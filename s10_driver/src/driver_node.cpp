@@ -35,6 +35,7 @@
 #endif
 
 #include "deep_protocol/client.hpp"
+#include "deep_protocol/control.hpp"
 #include "deep_protocol/messages.hpp"
 #include "deep_protocol/model.hpp"
 #include "deep_protocol/motion.hpp"
@@ -54,7 +55,6 @@ namespace
 
 constexpr double kMotionStale = 0.5;   // s: no motion report this long, no odometry
 constexpr double kImuStale = 0.5;      // s: an older /IMU sample gives no heading
-constexpr double kStoppedSpeed = 0.05;  // m/s, rad/s: "stopped" for a gait switch
 
 double steady_now()
 {
@@ -807,8 +807,8 @@ private:
     }
     {
       std::lock_guard<std::mutex> lock(motion_mutex_);
-      moving = moving || std::abs(motion_.vx) > kStoppedSpeed ||
-        std::abs(motion_.vy) > kStoppedSpeed || std::abs(motion_.wz) > kStoppedSpeed;
+      moving = moving || std::abs(motion_.vx) > dp::kStoppedSpeed ||
+        std::abs(motion_.vy) > dp::kStoppedSpeed || std::abs(motion_.wz) > dp::kStoppedSpeed;
     }
     if (moving) {
       res.success = false;

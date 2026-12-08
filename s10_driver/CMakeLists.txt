@@ -31,6 +31,7 @@ find_package(Threads REQUIRED)
 # The DEEP Robotics protocol, free of ROS (shared with m20s_ros2: change both).
 add_library(deep_protocol STATIC
   src/deep_protocol/client.cpp
+  src/deep_protocol/control.cpp
   src/deep_protocol/frame.cpp
   src/deep_protocol/messages.cpp
   src/deep_protocol/model.cpp
@@ -61,6 +62,7 @@ install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_deep_protocol
+    test/test_control.cpp
     test/test_frame.cpp
     test/test_messages.cpp
     test/test_motion.cpp
