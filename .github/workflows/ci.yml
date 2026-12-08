@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: build-test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: ros:jazzy-ros-base-noble
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src/s10_ros2
+      - name: Dependencies
+        run: |
+          apt-get update
+          rosdep update --rosdistro jazzy
+          rosdep install --from-paths src --ignore-src -y --rosdistro jazzy
+          apt-get install -y --no-install-recommends liburdfdom-tools
+      - name: Build
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          colcon build --event-handlers console_cohesion+ \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release
+      - name: Test (deep_protocol gtests, ament linters)
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          colcon test --event-handlers console_cohesion+
+          colcon test-result --verbose
+      - name: Build with drdds (velocity_via topic)
+        run: |
+          source /opt/ros/jazzy/setup.bash
+          DEEP_WITH_DRDDS=1 colcon build --packages-select s10_driver \
+            --cmake-args -DWITH_DRDDS=ON
+      - name: URDF
+        run: |
+          source install/setup.bash
+          for args in "" "use_sensors:=false" "imu_rpy:=1.57 1.57 0"; do
+            xacro src/s10_ros2/s10_description/urdf/s10.urdf.xacro ${args:+"$args"} > /tmp/s10.urdf
+            check_urdf /tmp/s10.urdf > /dev/null && echo "URDF ok: ${args:-defaults}"
+          done
+      - name: Launch files
+        run: |
+          source install/setup.bash
+          ros2 launch s10_bringup bringup.launch.py --show-args > /dev/null
+          ros2 launch s10_driver s10_driver.launch.py --show-args > /dev/null
+          ros2 launch s10_description description.launch.py --show-args > /dev/null
+          ros2 launch s10_description display.launch.py --show-args > /dev/null
+      - name: Driver starts without a robot
+        run: |
+          source install/setup.bash
+          log=/tmp/s10_driver.log
+          timeout -s INT 6 install/s10_driver/lib/s10_driver/s10_driver_node --ros-args \
+            --params-file install/s10_driver/share/s10_driver/config/s10_driver.yaml \
+            -p robot_ip:=127.0.0.1 > "$log" 2>&1 || true
+          cat "$log"
+          grep -q "waiting for the robot" "$log" || { echo "::error::driver did not start"; exit 1; }
