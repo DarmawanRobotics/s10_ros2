@@ -50,6 +50,8 @@ V1.0.3-0 of the Lynx S10, without a robot at hand: everything only the robot can
 - `stand_up` does every vendor step (Navigation usage mode, stand unless already standing, flat
   navigation gait `0x3002`); `sit_down`, `emergency_stop` (soft stop), `control_right`, `dock`
   and `undock` (the vendor's auto-charge), `flat_gait` and `stairs_gait`.
+- Without control, a drive command takes it while the robot stands (Navigation usage mode and a
+  navigation gait): a robot stood up by the vendor remote or another tool drives as well.
 - Starts without the robot, reconnects by itself, sends zero and closes on shutdown.
 - The protocol (framing, JSON, state, TLS transport, client, velocity and odometry logic) is a
   ROS-free C++ library (`deep_protocol`) with gtests: frames, the guide's JSON, and a fake robot
@@ -150,7 +152,7 @@ ros2 service call /s10/sit_down std_srvs/srv/Trigger
 
 | Name | Type | Notes |
 |---|---|---|
-| `cmd_vel` (sub) | `geometry_msgs/Twist` | body frame; clamped to `max_vx`, `max_vy`, `max_wz`; zero after `cmd_timeout`, then nothing; ignored while control is not held |
+| `cmd_vel` (sub) | `geometry_msgs/Twist` | body frame; clamped to `max_vx`, `max_vy`, `max_wz`; zero after `cmd_timeout`, then nothing; ignored while control is not held (then a drive command takes control if the robot stands, see Control) |
 | `odom` | `nav_msgs/Odometry` | 50 Hz; `odom` → `base_link`; twist from the motion report, pose integrated (heading from the IMU); covariances set; no TF unless `publish_tf` |
 | `imu` | `sensor_msgs/Imu` | `/IMU` (200 Hz) republished in `imu_link` |
 | `battery` | `sensor_msgs/BatteryState` | 1 Hz; voltage, percentage, temperature; CHARGING while charging; `present` false without the link |
@@ -166,8 +168,25 @@ ros2 service call /s10/sit_down std_srvs/srv/Trigger
 
 **Control.** The velocity command works only in the robot's Navigation usage mode, so the driver
 holds control while it has the link and the robot reports Navigation Mode. `stand_up` and
-`control_right` set it. Without control `cmd_vel` is dropped, `diagnostics` is WARN, and the gait
-services refuse. A vendor remote or app that switches the mode takes control away.
+`control_right` set it, and so does a drive command (below). Without control `cmd_vel` is
+dropped, `diagnostics` is WARN, and the gait services refuse. A vendor remote or app that
+switches the mode takes control away.
+
+**Taking control on a drive command** (`take_control_on_cmd_vel`, on by default). A robot stood
+up by the vendor remote or another tool stands in RL control in the regular usage mode. Without
+control, a `cmd_vel` above 0.1 m/s or rad/s on one axis (never a stick at rest or noise) takes
+control when all of these hold: the link and a basic status; a standing state (stand or RL
+control: never after a soft emergency stop, nor sitting, idle or damping, which need `stand_up`);
+no hardware emergency stop; the robot stopped (measured at most 0.05 m/s and rad/s, so no other
+controller drives it); no stand, sit or gait call running; no failed take and no `emergency_stop`
+within `take_control_retry_sec`. The driver then sets the Navigation usage mode and, when the
+robot has no navigation gait, flat navigation `0x3002` (stair navigation `0x3003` from the regular
+stair gait), off the `cmd_vel` callback. That command and the ones during the take are dropped
+(about 2 to 4 s: the robot answers each request in 1 to 2 s); the next ones drive once the robot
+reports Navigation Mode, so the stick stays pushed. An `emergency_stop` during a take stops it
+before its next request, and the robot's state is checked again before the gait. The log says
+why a command is ignored (`cmd_vel ignored: not standing (sit): stand_up first`) and, once per
+take, what it set.
 
 **Behaviour.**
 - Starts without the robot: logs once (`waiting for the robot`), `diagnostics` ERROR with
@@ -190,6 +209,7 @@ services refuse. A vendor remote or app that switches the mode takes control awa
 | `heartbeat_rate` | `2.0` | Hz, at least 1 |
 | `link_timeout`, `reconnect_period`, `connect_timeout` | `1.0`, `1.0`, `2.0` | s |
 | `request_timeout`, `stand_timeout` | `3.0`, `15.0` | s: the robot's answer to a command; standing |
+| `take_control_on_cmd_vel`, `take_control_retry_sec` | `true`, `2.0` | without control, a drive command takes it while the robot stands (Control above); s without a take after a failed take or `emergency_stop` |
 | `velocity_via`, `nav_cmd_topic` | `protocol`, `/NAV_CMD` | `topic` needs `-DWITH_DRDDS=ON` |
 | `control_frequency` | `20.0` | Hz, velocity commands (`topic`: 10 Hz) |
 | `cmd_timeout`, `zero_hold` | `0.5`, `1.0` | s without `cmd_vel` before zero; s of zeros before the driver stops sending |
@@ -262,6 +282,8 @@ Check the running driver with `scripts/check_driver.py --namespace s10` in Dharm
   with the link pulled (Ethernet unplugged): the robot's own 2 s heartbeat timeout must stop it.
 - Switch gaits only when the robot stands still, and to `stairs_gait` before the stairs, never
   on them (the guide's rule; the driver refuses while it moves).
+- A drive command takes control back from a vendor remote or app that set the regular usage mode,
+  once the robot stands still: set `take_control_on_cmd_vel: false` where they must keep it.
 - `Charge` 2 (forced charging reset) cuts the charging current; the driver never sends it.
 
 ## Verify on the robot
@@ -282,6 +304,10 @@ Written from the guides only. On the first robot, check and note:
 - [x] Usage mode and gait calls are answered; the gaits `0x3002` and `0x3003` switch while
       standing. A stand while in RL control (17) gets no answer, so `stand_up` skips it there
       (CD1 PRO).
+- [ ] Taking control on a drive command: on a robot stood up by another tool (RL control,
+      regular, basic gait), a pushed stick sets the Navigation usage mode and the flat
+      navigation gait, and the robot drives after the take; nothing is sent while it sits or
+      after `emergency_stop`.
 - [ ] Velocity command units and signs: +X forward, +Y left, +Yaw counter-clockwise, in m/s and
       rad/s, accepted at 20 Hz; the robot stops on zero.
 - [ ] Motion report `LinearX`, `LinearY`, `AngularZ`: body frame, units, signs (`odom` follows a
