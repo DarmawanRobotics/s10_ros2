@@ -672,17 +672,22 @@ private:
       return;
     }
     if (!require_link(*res) ||
-      !step(*res, "usage mode navigation", dp::set_usage_mode(dp::usage_mode::kNavigation)) ||
-      !step(*res, "stand", dp::set_motion_state(model_->stand)))
+      !step(*res, "usage mode navigation", dp::set_usage_mode(dp::usage_mode::kNavigation)))
     {
       return;
     }
-    const auto & standing = model_->standing_states;
+    // Standing already (RL control too, e.g. stood up by the vendor remote or another tool):
+    // the S10 does not answer a stand command there (no reply in 3 s, CD1 PRO), so only the
+    // usage mode and the gait are set.
+    const bool was_standing = dp::is_standing(*model_, client_->state().motion_state);
+    if (!was_standing && !step(*res, "stand", dp::set_motion_state(model_->stand))) {
+      return;
+    }
     const double deadline = steady_now() + stand_timeout_;
     int state = 0;
     while (true) {
       state = client_->state().motion_state;
-      if (std::find(standing.begin(), standing.end(), state) != standing.end()) {
+      if (dp::is_standing(*model_, state)) {
         break;
       }
       if (steady_now() > deadline || !client_->linked()) {
@@ -697,8 +702,8 @@ private:
       return;
     }
     res->success = true;
-    res->message = "standing (" + dp::motion_state_text(state) +
-      "), navigation mode, flat navigation gait";
+    res->message = std::string(was_standing ? "already standing (" : "standing (") +
+      dp::motion_state_text(state) + "), navigation mode, flat navigation gait";
   }
 
   void on_sit_down(const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> res)

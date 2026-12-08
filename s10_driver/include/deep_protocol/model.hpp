@@ -35,6 +35,9 @@ std::vector<std::string> model_keys();
 // True when `reported` (BasicStatus "Model") belongs to `model`.
 bool model_matches(const ModelInfo & model, const std::string & reported);
 
+// True when `motion_state` (BasicStatus "MotionState") is one of the model's standing states.
+bool is_standing(const ModelInfo & model, int motion_state);
+
 // Texts of the status codes, for diagnostics.
 std::string motion_state_text(int state);
 std::string gait_text(int gait_code);
