@@ -27,8 +27,10 @@
 #include <vector>
 
 #include "deep_protocol/client.hpp"
+#include "deep_protocol/control.hpp"
 #include "deep_protocol/frame.hpp"
 #include "deep_protocol/messages.hpp"
+#include "deep_protocol/model.hpp"
 
 namespace dp = deep_protocol;
 using namespace std::chrono_literals;
@@ -95,7 +97,9 @@ struct Certificate
 };
 
 // One client at a time; answers every request but the velocity command and pushes the status
-// reports after each heartbeat while `push_reports` is set.
+// reports after each heartbeat while `push_reports` is set: the basic status (`push_basic`,
+// RL control, flat navigation gait, `usage_mode`), a motion report at rest (`push_motion`) and
+// the device status.
 class FakeRobot
 {
 public:
@@ -156,6 +160,9 @@ public:
   }
 
   std::atomic<bool> push_reports{true};
+  std::atomic<bool> push_basic{true};
+  std::atomic<bool> push_motion{false};
+  std::atomic<int> usage_mode{dp::usage_mode::kNavigation};
   std::atomic<bool> answer{true};
   std::atomic<int> error_code{0};
   std::atomic<int> accepted{0};
@@ -195,17 +202,24 @@ private:
       }
     }
     if (m.type == dp::type::kHeartbeat && m.command == dp::command::kHeartbeat && push_reports) {
-      const std::string basic =
-        R"({"PatrolDevice":{"Type":1048676,"Command":15728640,"Time":"2026-01-01 00:00:00",
-        "Items":{"BasicStatus":{"MotionState":17,"Gait":12290,"HES":0,"ControlUsageMode":1,
-        "PowerManagement":0,"Sleep":false,"Model":"CD1","Version":"STD","Charge":0}}}})";
+      nlohmann::json basic;
+      basic["PatrolDevice"] = {{"Type", dp::type::kHeartbeat},
+        {"Command", dp::command::kStatusReport}, {"Time", "2026-01-01 00:00:00"},
+        {"Items", {{"BasicStatus", {{"MotionState", 17}, {"Gait", 12290}, {"HES", 0},
+              {"ControlUsageMode", usage_mode.load()}, {"PowerManagement", 0},
+              {"Sleep", false}, {"Model", "CD1"}, {"Version", "STD"}, {"Charge", 0}}}}}};
+      const std::string motion =
+        R"({"PatrolDevice":{"Type":1048577,"Command":15728640,"Time":"2026-01-01 00:00:00",
+        "Items":{"MotionStatus":{"LinearX":0,"LinearY":0,"AngularZ":0,"MotionState":17,
+        "Gait":12290}}}})";
       nlohmann::json device;
       device["PatrolDevice"] = {{"Type", dp::type::kDevice},
         {"Command", dp::command::kStatusReport}, {"Time", "2026-01-01 00:00:00.000"},
         {"Items", {{"BatteryList", {{{"Voltage", 76.0}, {"BatteryLevel", 55},
               {"battery_temperature", 30.0}, {"charge", false},
               {"serial", std::string(1500, 'S')}}}}}}}; // > 1000 bytes: two sub-packets
-      return push(ssl, fd, 900, basic) && push(ssl, fd, 901, device.dump());
+      return (!push_basic || push(ssl, fd, 900, basic.dump())) &&
+             (!push_motion || push(ssl, fd, 902, motion)) && push(ssl, fd, 901, device.dump());
     }
     return true;
   }
@@ -402,6 +416,53 @@ TEST(Client, LinkLossAndReconnect)
   ASSERT_TRUE(wait_for([&] {return client.linked();}, 3000ms));
   EXPECT_GE(robot.accepted.load(), 2);
   EXPECT_GE(client.reconnects(), 2u);
+}
+
+TEST(Client, ReportsCountOnTheirConnectionOnly)
+{
+  // A take needs the robot's state now: after a link loss, the basic status and the motion
+  // report of the earlier connection no longer count, until they arrive again.
+  FakeRobot robot(nullptr);
+  robot.usage_mode = dp::usage_mode::kRegular;
+  robot.push_motion = true;
+  dp::Client client(config_for(robot.port(), false));
+  client.start();
+  const auto * s10 = dp::find_model("s10");
+  ASSERT_NE(s10, nullptr);
+  const auto plan = [&] {
+      dp::TakeControlContext context;
+      context.linked = client.linked();
+      return dp::plan_take_control(client.state(), *s10, {0.3, 0.0, 0.0}, context);
+    };
+  ASSERT_TRUE(
+    wait_for(
+      [&] {
+        const auto s = client.state();
+        return client.linked() && s.have_basic && s.have_motion;
+      }, 3000ms));
+  EXPECT_TRUE(plan().take) << plan().reason;
+
+  robot.push_basic = false;  // from the reconnect on: the device status only (the link is up)
+  robot.push_motion = false;
+  robot.push_reports = false;  // link lost after link_timeout
+  ASSERT_TRUE(wait_for([&] {return !client.linked();}, 3000ms));
+  robot.push_reports = true;
+  ASSERT_TRUE(wait_for([&] {return client.linked();}, 3000ms));
+  std::this_thread::sleep_for(300ms);  // device reports, nothing else
+  ASSERT_TRUE(client.linked());
+  EXPECT_FALSE(client.state().have_basic);
+  EXPECT_FALSE(client.state().have_motion);
+  EXPECT_EQ(plan().reason, "no basic status from the robot yet");
+
+  robot.push_basic = true;
+  ASSERT_TRUE(wait_for([&] {return client.state().have_basic;}, 2000ms));
+  EXPECT_FALSE(client.state().have_motion);
+  EXPECT_EQ(plan().reason, "no motion report from the robot yet");
+
+  robot.push_motion = true;
+  ASSERT_TRUE(wait_for([&] {return client.state().have_motion;}, 2000ms));
+  EXPECT_TRUE(plan().take) << plan().reason;
+  client.stop();
 }
 
 TEST(Client, StopSendsWhatIsQueued)

@@ -69,6 +69,7 @@ public:
 
   // Status reports are arriving.
   bool linked() const {return linked_;}
+  // The reports applied so far; have_basic and have_motion: on the current connection.
   RobotState state() const;
   std::string stream_description() const;
 
