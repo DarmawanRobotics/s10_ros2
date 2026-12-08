@@ -2,7 +2,10 @@
 #include "deep_protocol/charge.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
+
+#include "deep_protocol/messages.hpp"
 
 namespace deep_protocol
 {
@@ -49,7 +52,7 @@ void ChargeGuard::report(int charge, double now)
   if (was_running) {
     settle_end_ = now + settle_sec_;
   }
-  if (dock_held_ && now - dock_at_ > settle_sec_) {
+  if (dock_held_ && !dock_calling_ && now - dock_at_ > settle_sec_) {
     dock_held_ = false;  // idle all along: the dock call started no task
   }
 }
@@ -57,11 +60,13 @@ void ChargeGuard::report(int charge, double now)
 void ChargeGuard::dock_sent(double now)
 {
   dock_held_ = true;
+  dock_calling_ = true;
   dock_at_ = now;
 }
 
 void ChargeGuard::dock_answered(bool refused, double now)
 {
+  dock_calling_ = false;
   if (refused) {
     dock_held_ = false;
     return;
@@ -82,7 +87,7 @@ ChargeTask ChargeGuard::task(double now) const
   if (charge_ > 0) {
     return ChargeTask::kRunning;
   }
-  if (dock_held_) {
+  if (dock_held_ || dock_calling_) {
     return ChargeTask::kDockCalled;
   }
   if (now < settle_end_) {
@@ -134,6 +139,26 @@ std::string charge_task_text(int charge)
     case 6: return "charging by cable";
     default: return "Charge " + std::to_string(charge);
   }
+}
+
+bool charge_clear_allowed(int charge)
+{
+  return charge == kChargeError;
+}
+
+bool charge_start_not_allowed(int error_code, const std::string & message)
+{
+  if (error_code == error_code::kNotAllowed) {
+    return true;
+  }
+  if (error_code < 0) {
+    return false;  // no answer
+  }
+  std::string lower;
+  for (char ch : message) {
+    lower += static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return lower.find("not allowed operation") != std::string::npos;
 }
 
 std::vector<Fault> charge_faults(const std::vector<Fault> & faults)

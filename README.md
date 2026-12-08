@@ -46,19 +46,23 @@ V1.0.3-0 of the Lynx S10, without a robot at hand: everything only the robot can
   `/IMU` is republished as `imu` in `imu_link`.
 - `cmd_vel` → the protocol's velocity command (`0x00110002`, real units, Navigation Mode),
   clamped to the guide's ranges (±1.67 m/s, ±0.4 m/s, ±1.0 rad/s); zero after `cmd_timeout`.
-  Optionally the robot's `/NAV_CMD` topic at 10 Hz instead (`drdds/msg/NavCmd`, a build option).
+  Sent at `control_frequency`, or each command on receipt with `send_on_command` (off until the
+  robot's rate is verified). Optionally the robot's `/NAV_CMD` topic at 10 Hz instead
+  (`drdds/msg/NavCmd`, a build option).
 - `stand_up` does every vendor step (Navigation usage mode, stand unless already standing, flat
   navigation gait `0x3002`); `sit_down`, `emergency_stop` (soft stop), `control_right`, `dock`
-  and `undock` (the vendor's auto-charge), `flat_gait` and `stairs_gait`.
+  and `undock` (the vendor's auto-charge), `flat_gait` and `stairs_gait`. `dock` clears the
+  vendor's task in error once (`Charge` 2, then `Charge` 1 again).
 - Without control, a drive command takes it while the robot stands (Navigation usage mode and a
   navigation gait): a robot stood up by the vendor remote or another tool drives as well.
 - Hands off during the vendor's auto-charge: from `dock` until the robot reports idle again and
   `charge_settle_sec` after, no `cmd_vel` (no zero either), no take of control, no stand, sit,
   gait or usage mode call; `emergency_stop` and `undock` pass.
-- Starts without the robot, reconnects by itself, sends zero and closes on shutdown.
+- Starts without the robot, reconnects by itself (no velocity on a new connection before its
+  first basic status), sends zero and closes on shutdown (nothing after that zero).
 - The protocol (framing, JSON, state, TLS transport, client, velocity and odometry logic) is a
   ROS-free C++ library (`deep_protocol`) with gtests: frames, the guide's JSON, and a fake robot
-  over TCP and TLS.
+  over TCP and TLS; the node itself is tested against the fake robot too.
 
 **Description** (`s10_description`)
 - xacro URDF: DEEP Robotics' body, 16 joints (HipX, HipY, Knee, Wheel per leg) and meshes from
@@ -155,7 +159,7 @@ ros2 service call /s10/sit_down std_srvs/srv/Trigger
 
 | Name | Type | Notes |
 |---|---|---|
-| `cmd_vel` (sub) | `geometry_msgs/Twist` | body frame; clamped to `max_vx`, `max_vy`, `max_wz`; zero after `cmd_timeout`, then nothing; ignored while control is not held (then a drive command takes control if the robot stands, see Control), and during the vendor's charge task (see Charging) |
+| `cmd_vel` (sub) | `geometry_msgs/Twist` | body frame; KeepLast(1), reliable; clamped to `max_vx`, `max_vy`, `max_wz`; sent at `control_frequency`, or on receipt with `send_on_command` (see Sending cmd_vel); zero after `cmd_timeout`, then nothing; ignored while control is not held (then a drive command takes control if the robot stands, see Control), and during the vendor's charge task (see Charging) |
 | `odom` | `nav_msgs/Odometry` | 50 Hz; `odom` → `base_link`; twist from the motion report, pose integrated (heading from the IMU); covariances set; no TF unless `publish_tf` |
 | `imu` | `sensor_msgs/Imu` | `/IMU` (200 Hz) republished in `imu_link` |
 | `battery` | `sensor_msgs/BatteryState` | 1 Hz; voltage, percentage, temperature; CHARGING while charging; `present` false without the link |
@@ -166,7 +170,7 @@ ros2 service call /s10/sit_down std_srvs/srv/Trigger
 | `sit_down` (srv) | | zero, then sit |
 | `emergency_stop` (srv) | | zero, then the soft emergency stop (MotionParam `-2`); always accepted; without the link `success: false`: use the hardware stop; then no drive command takes control until `stand_up` or `control_right` |
 | `control_right` (srv) | | the protocol has no control arbitration: sets the Navigation usage mode, message `no arbitration ...` |
-| `dock`, `undock` (srv) | | the vendor's auto-charge: `dock` starts it (`Charge` 1) only while the robot reports idle, else answers why (the task, its `0x94xx` faults); `undock` stops it (`Charge` 0), always accepted. See Charging |
+| `dock`, `undock` (srv) | | the vendor's auto-charge: `dock` starts it (`Charge` 1) only while the robot reports idle in a basic status from after the call, else answers why (the task, its `0x94xx` faults); a task in error it clears once (`Charge` 2, then `Charge` 1 again), not after an `emergency_stop`; `undock` stops it (`Charge` 0), always accepted. See Charging |
 | `flat_gait`, `stairs_gait` (srv) | | gaits `0x3002`, `0x3003`; refused while the robot moves (the guide: switch only when stopped, and before the stairs) |
 
 `stand_up`, `sit_down`, `control_right` and the gaits refuse during the vendor's charge task, with
@@ -202,6 +206,27 @@ WARN, `taking control did not finish`) until a later take finishes (a drive comm
 says why a command is ignored (`cmd_vel ignored: not standing (sit): stand_up first`), why a take
 failed and, once per take, what it set.
 
+**Sending cmd_vel.** By default the control timer sends at `control_frequency` (20 Hz): the
+latest command, zeros for `zero_hold` once no command came for `cmd_timeout`, then nothing; a
+command waits for the next tick, up to one period (50 ms). With `send_on_command: true` (the
+protocol path) a command leaves on receipt, in the `cmd_vel` callback, after the checks of the
+tick (control held, no unfinished take, nothing during the vendor's charge task): at once while
+the robot's rate allows it, and always when it is the zero that stops a motion; else it is held
+and the timer, at 100 Hz in this mode, sends the latest command once the rate allows it. The rate
+is a token bucket: a command sent takes a token, one comes back every `min_send_gap` (0.02 s),
+and two at most are kept. A stick at 50 Hz thus leaves on receipt even when a command comes a
+little early or two come bunched by the network, and a faster source is held to 50 a second; a
+zero after a zero needs a token too. (A hard gap of `min_send_gap` from the last send held most
+commands of a 50 Hz stick for a tick and lost about one in six.) Without a new command the timer
+sends the last one again after 1/`control_frequency` s (the keepalive), so the robot gets at least
+`control_frequency` commands a second as before, and `cmd_timeout` and `zero_hold` work as before:
+the commands end `cmd_timeout` + `zero_hold` (1.5 s) after the last `cmd_vel`. At most 2 +
+1/`min_send_gap` commands leave in any second (52), plus the zeros that stop. `cmd_vel` is
+KeepLast(1), reliable and volatile (a late command is dropped for the newer one), and it shares a
+callback group with the control timer, off the IMU and odometry callbacks. `send_on_command` stays
+off until the robot is shown to take 50 commands a second (Verify on the robot); `false` is the
+rollback: the 20 Hz tick, as before.
+
 **Charging.** `dock` starts the vendor's auto-charge (`Charge` 1) and the robot's motion host
 runs all of it: it sets the Navigation usage mode itself, walks to the dock and charges; on
 `undock` (`Charge` 0) it leaves the dock, or stops on the way there, and sets the regular usage
@@ -217,32 +242,77 @@ cable), and for `charge_settle_sec` (5 s) after the robot reports idle again:
   shutdown (log: `cmd_vel ignored: <why>`, every 10 s at most);
 - no take of control;
 - `stand_up`, `sit_down`, `control_right`, `flat_gait`, `stairs_gait` and `dock` refuse, with
-  the reason;
+  the reason (`dock` clears a task in error, below; the reason then ends `; dock clears it`);
 - `emergency_stop` (people first: it breaks the task, `Charge` 4) and `undock` always pass;
 - `diagnostics` is WARN, `control not held: <why>` (ERROR while the robot lists a fault:
   `fault: <faults>; control not held: <why>`); the log says when it starts and ends.
 
 `dock` sends `Charge` 1 only while the robot reports idle (`Charge` 0): the robot refused it,
 `Not allowed operation`, while its task ran or was in error, and accepted it in the regular and
-in the Navigation usage mode alike. Before it the driver sends one zero velocity (Dharma's motion
-stops) and nothing else: no usage mode, gait or posture, and never `Charge` 2. A refused `dock`
-ends the hold at once; an accepted one (or one without an answer) holds until the robot reports
-its task, or reports idle for `charge_settle_sec` after the answer (no task started). A robot that
-reports no `Charge` stays held after `dock` until `undock`. After an error (`Charge` 4) the
-vendor remote or app clears it. Once the task is over the robot stands in the regular usage mode
-with the basic gait, like a robot stood up by the vendor remote: a deliberate drive command
-takes control (above), zeros and a stick at rest never do; or `stand_up` / `control_right`.
+in the Navigation usage mode alike. It decides on a basic status the robot sent after the call
+came (up to one status period, 0.5 s; none within `request_timeout`: `not sent: no basic status
+from the robot in 3.0 s`): after a reconnect the state keeps the earlier connection's `Charge`
+until the first one, and a task started meanwhile must not get the zero or `Charge` 1. Before
+`Charge` 1 the driver sends one zero velocity (Dharma's motion stops) and nothing else: no usage
+mode, gait or posture. A refused `dock` ends the hold at once; an accepted one (or one without an
+answer) holds until the robot reports its task, or reports idle for `charge_settle_sec` after the
+answer (no task started). A robot that reports no `Charge` stays held after `dock` until
+`undock`. `dock` clears a task in error once (below). Once the task is over the robot stands in
+the regular usage mode with the basic gait, like a robot stood up by the vendor remote: a
+deliberate drive command takes control (above), zeros and a stick at rest never do; or `stand_up`
+/ `control_right`. A second call while a `dock` call runs answers `busy: a dock call runs;
+charge_state shows where it is`.
 Dharma's bridge stands down for the task too (no sticks, navigation paused, the field `off` in the
 app) with `drive.charge_state_topic: charge_state`, set in `dharma_robots/s10/stack.yaml`.
+
+**Clearing a task in error** (`dock_auto_clear`, on by default). The vendor's task in error
+(`Charge` 4, after an arrival timeout `0x9409` for one) refuses `Charge` 1, `0xE008` `Not allowed
+operation`, until it is cleared. `dock` then clears it, once per call: `Charge` 2 (the forced
+reset: it ends the task and its error, and cuts the charging current), up to `dock_clear_timeout`
+(5 s) for the robot to report idle, then `Charge` 1 once more. The robot in error is cleared
+first; after a `Charge` 1 refused as not allowed the driver waits for the robot's next basic
+status and clears only if it reports error. A `Charge` 1 refused while the robot reports idle is
+answered as it came (`not cleared: dock clears only a task in error`): a task the robot has just
+started, by the vendor remote or app, may not show in its report yet, and `Charge` 2 would end it.
+`Charge` 2 never goes while the robot reports idle, its task (docking, charging, undocking, on the
+dock without current, charging by cable) or no `Charge`, nor on a `Charge` from before the call or
+from an earlier connection. Nor after an `emergency_stop` since the last `stand_up` or
+`control_right`: a person stopped the robot (people first, the stop breaks the task), so `dock`
+refuses as without `dock_auto_clear` (`...; not cleared: emergency_stop was called since the last
+stand_up or control_right`) and the vendor remote or app clears it; the clear is for the task's
+own errors (`0x9409`, `0x940A`). The driver's hands stay off all along, from before the first
+request until the robot reports its task or the call fails (no velocity, not even the zero before
+the second `Charge` 1, and no usage mode, gait or posture), and an `emergency_stop`, an `undock`
+or a lost link during the call stops it before its next request. The answer and the log say each
+step:
+
+- `cleared the vendor's charge error (Charge 2), then autonomous charging started: ...`;
+- `Charge 1 was refused (Not allowed operation, charge_state error): cleared the vendor's charge
+  task (Charge 2), then autonomous charging started: ...`;
+- on failure the step, the robot's `charge_state` and charge faults, and `the vendor remote or
+  app may be needed`; refused again while the robot stays idle, that the vendor's auto-charge may
+  want the basic gait, which the driver never sets by itself.
+
+A call that clears makes up to three requests (`request_timeout` each, 3 s; the robot answers in
+1 to 2 s) and waits up to three times for the robot's report (a basic status from after the call,
+2 Hz; the next one after a refusal; idle after `Charge` 2, up to `dock_clear_timeout`): it can
+take longer than Dharma's `commands.robot_call_timeout_sec` (10 s). The app then shows `<service>
+did not answer` while the call goes on in the driver; `charge_state` shows where it went, and
+another call meanwhile answers `busy: a dock call runs`. `dock_auto_clear: false` keeps the
+earlier behaviour: `dock` refuses while the robot reports error (the vendor remote or app clears
+it) and answers a refused `Charge` 1 as it came.
 
 **Behaviour.**
 - Starts without the robot: logs once (`waiting for the robot`), `diagnostics` ERROR with
   `connected: false`, retries every `reconnect_period`.
 - Link lost (no status report for `link_timeout`, 1 s): the command is dropped, `diagnostics`
-  ERROR, reconnects by itself; no stale command is sent after the reconnect.
+  ERROR, reconnects by itself; no stale command is sent after the reconnect, and no command at
+  all before the new connection's first basic status (until then the usage mode and `Charge` are
+  the earlier connection's, and the motion report may come first).
 - The driver never moves the robot on its own; only `cmd_vel` and the services move it.
 - SIGINT / SIGTERM: one zero velocity (none during the vendor's charge task), then the
-  connection closes.
+  connection closes; no velocity command leaves after that zero, though the executor still runs
+  the `cmd_vel` callback meanwhile.
 - One control connection: run one driver per robot, and no other protocol client that commands.
 
 <details>
@@ -256,11 +326,13 @@ app) with `drive.charge_state_topic: charge_state`, set in `dharma_robots/s10/st
 | `tls_verify`, `tls_ca_file` | `false`, empty | check the robot's certificate (self-signed: give it, or its CA, as a PEM file); false logs a warning at start |
 | `heartbeat_rate` | `2.0` | Hz, at least 1 |
 | `link_timeout`, `reconnect_period`, `connect_timeout` | `1.0`, `1.0`, `2.0` | s |
-| `request_timeout`, `stand_timeout` | `3.0`, `15.0` | s: the robot's answer to a command; standing |
+| `request_timeout`, `stand_timeout` | `3.0`, `15.0` | s: the robot's answer to a command (and `dock`'s wait for a basic status from after the call); standing |
 | `take_control_on_cmd_vel`, `take_control_retry_sec` | `true`, `2.0` | without control, a drive command takes it while the robot stands (Control above); s without a take after a failed take (after `emergency_stop`: none until `stand_up` or `control_right`) |
 | `charge_settle_sec` | `5.0` | s the driver keeps its hands off after the robot reports idle again at the end of the vendor's charge task (Charging above); also how long idle reports after an accepted `dock` may come before the robot reports its task |
+| `dock_auto_clear`, `dock_clear_timeout` | `true`, `5.0` | `dock` clears a task in error once (`Charge` 2, then `Charge` 1 again; not after an `emergency_stop`; Clearing above); s it waits for the robot to report idle after that `Charge` 2 |
 | `velocity_via`, `nav_cmd_topic` | `protocol`, `/NAV_CMD` | `topic` needs `-DWITH_DRDDS=ON` |
-| `control_frequency` | `20.0` | Hz, velocity commands (`topic`: 10 Hz) |
+| `control_frequency` | `20.0` | Hz, velocity commands (`topic`: 10 Hz); with `send_on_command` the keepalive: the last command again after 1/`control_frequency` s without one |
+| `send_on_command`, `min_send_gap` | `false`, `0.02` | `protocol` only: each `cmd_vel` sent on receipt, one per `min_send_gap` s on average with a burst of two (a held command goes at the 100 Hz tick; the zero that stops, at once); `false`: at `control_frequency` (Sending cmd_vel above) |
 | `cmd_timeout`, `zero_hold` | `0.5`, `1.0` | s without `cmd_vel` before zero; s of zeros before the driver stops sending |
 | `max_vx`, `max_vy`, `max_wz` | `1.67`, `0.4`, `1.0` | the clamp |
 | `odom_frame`, `base_frame`, `publish_tf`, `odom_rate` | `odom`, `base_link`, `false`, `50.0` | |
@@ -280,7 +352,7 @@ app) with `drive.charge_state_topic: charge_state`, set in `dharma_robots/s10/st
 | motion state | `0x00100001` | `0x00200002` | `MotionParam`: 1 stand, 4 sit, -2 soft emergency stop |
 | gait | `0x00100001` | `0x00300002` | `GaitParam`: `0x3002` flat, `0x3003` stairs (navigation) |
 | velocity | `0x00100001` | `0x00110002` | `X`, `Y` (m/s), `Yaw` (rad/s); `Z`, `Roll`, `Pitch` 0; no answer |
-| autonomous charging | `0x00100004` | `0x00100002` | `Charge`: 1 start (only while the robot reports idle), 0 stop (2, the forced reset, is never sent) |
+| autonomous charging | `0x00100004` | `0x00100002` | `Charge`: 1 start (only while the robot reports idle), 0 stop, 2 the forced reset (only from `dock` with `dock_auto_clear`, while the robot reports its task in error) |
 
 Every request but the velocity command gets the robot's call status response; its `ErrorCode`
 becomes the service's `success` and `message`.
@@ -333,7 +405,11 @@ Check the running driver with `scripts/check_driver.py --namespace s10` in Dharm
   on them (the guide's rule; the driver refuses while it moves).
 - A drive command takes control back from a vendor remote or app that set the regular usage mode,
   once the robot stands still: set `take_control_on_cmd_vel: false` where they must keep it.
-- `Charge` 2 (forced charging reset) cuts the charging current; the driver never sends it.
+- `Charge` 2 (forced charging reset) ends the vendor's task and its error, and cuts the charging
+  current: the driver sends it only from `dock`, once per call, while the robot reports its task
+  in error in a basic status from after the call, never while it is idle, docks, charges or
+  leaves the dock, nor after an `emergency_stop` (Clearing above); `dock_auto_clear: false` turns
+  it off.
 - During the vendor's auto-charge only `emergency_stop` and `undock` reach the robot (Charging):
   the vendor's task checks for obstacles (`0x9407`, `0x9408`) and stops on them, so the dock
   belongs in a room without people, the vendor remote in reach.
@@ -397,13 +473,25 @@ Written from the guides only. On the first robot, check and note:
 - [ ] `velocity_via: topic` only: the `drdds` message layout (`NavCmd`, `MetaType`, `Timestamp`,
       `NavCmdValue`) matches the robot's (`ros2 interface show drdds/msg/NavCmd` there).
 - [ ] With the vendor navigation services stopped, `dock` still docks.
+- [ ] `send_on_command: true` (T3), with the TCP frames captured on the user computer: from a
+      `/s10/cmd_vel` message to its velocity frame p50 at most 1 ms and p99 at most 5 ms, for
+      zeros and for a stick at 50 Hz (none lost); no more than 55 frames a second with a stick
+      held at 50 Hz (the pacer allows 52); the command timeout as before: the frames end
+      `cmd_timeout` + `zero_hold` (1.5 s) after the last command (a stop within `cmd_timeout`,
+      Safety); no velocity frame during the vendor's task, checked during a `dock` with the owner.
+      The robot takes 50 velocity commands a second (the vendor's rate test) before
+      `send_on_command` is on by default; until then, and to roll back, `send_on_command: false`.
+- [ ] `dock` clearing: `Charge` 2 while the task is in error, how long until the robot reports
+      idle (within `dock_clear_timeout`), and `Charge` 1 starting the task after it; whether a
+      `Charge` 1 is ever refused while the robot reports idle (the driver does not clear it), and
+      whether it then needs the basic gait.
 
 ## Develop
 
 CI ([ci.yml](.github/workflows/ci.yml)) runs on every push and pull request, in the
 `ros:jazzy` container: build (also with `-DWITH_DRDDS=ON`), `colcon test` (the `deep_protocol`
-gtests and the ament linters), the URDF through `check_urdf`, the launch files parsed, and the
-driver started without a robot.
+gtests, the node against the fake robot, and the ament linters), the URDF through `check_urdf`,
+the launch files parsed, and the driver started without a robot.
 
 ```bash
 colcon build && colcon test && colcon test-result --verbose

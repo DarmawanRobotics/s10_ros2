@@ -10,6 +10,9 @@ namespace deep_protocol
 namespace
 {
 
+// A token less a rounding error: one due at a control tick is there at that tick.
+constexpr double kOneToken = 1.0 - 1e-9;
+
 double clamp_axis(double value, double limit)
 {
   if (!std::isfinite(value)) {
@@ -68,6 +71,50 @@ std::optional<Velocity> VelocityGate::output(double now) const
 bool VelocityGate::moving(double now) const
 {
   return have_ && now - stamp_ <= cmd_timeout_ && !is_zero(last_);
+}
+
+SendPacer::SendPacer(double min_gap, double keepalive, double tick)
+: min_gap_(std::max(0.0, min_gap)), keepalive_(std::max(0.0, keepalive)),
+  tick_(std::max(0.0, tick))
+{
+}
+
+double SendPacer::tokens(double now) const
+{
+  if (!(min_gap_ > 0.0)) {
+    return kSendBurst;
+  }
+  return std::min(kSendBurst, tokens_ + (now - last_sent_) / min_gap_);
+}
+
+bool SendPacer::on_command(const Velocity & v, double now)
+{
+  if ((is_zero(v) && !stopped_) || tokens(now) >= kOneToken) {
+    return true;
+  }
+  holding_ = true;
+  return false;
+}
+
+bool SendPacer::on_tick(double now)
+{
+  if (tokens(now) < kOneToken) {
+    return false;
+  }
+  return holding_ || now - last_sent_ >= keepalive_ - tick_ / 2.0;
+}
+
+void SendPacer::sent(const Velocity & v, double now)
+{
+  tokens_ = std::max(0.0, tokens(now) - 1.0);
+  last_sent_ = now;
+  stopped_ = is_zero(v);
+  holding_ = false;
+}
+
+void SendPacer::reset()
+{
+  holding_ = false;
 }
 
 double wrap_angle(double angle)
