@@ -129,6 +129,50 @@ TEST(ChargeGuard, RefusedDockStartsNoTask)
   EXPECT_EQ(guard.task(5.0), ChargeTask::kRunning);
 }
 
+TEST(ChargeGuard, ADockCallHoldsThroughItsClear)
+{
+  // dock clears the vendor's task in error (Charge 2), waits for idle, then sends Charge 1:
+  // hands off all along, even with no settle time and long idle reports in between.
+  dp::ChargeGuard guard(0.0);
+  guard.report(4, 0.0);
+  guard.dock_sent(1.0);  // before Charge 2
+  EXPECT_EQ(guard.task(1.0), ChargeTask::kRunning);
+  guard.report(4, 1.5);
+  guard.report(0, 2.0);  // cleared: idle
+  EXPECT_EQ(guard.task(2.0), ChargeTask::kDockCalled);
+  guard.report(0, 30.0);
+  EXPECT_EQ(guard.task(30.0), ChargeTask::kDockCalled);
+  EXPECT_EQ(
+    guard.reason(30.0), "dock called: hands off until the robot reports its charge task");
+  guard.dock_sent(30.5);  // before Charge 1
+  guard.dock_answered(false, 31.0);  // accepted: held until the robot reports its task
+  EXPECT_EQ(guard.task(31.0), ChargeTask::kDockCalled);
+  guard.report(1, 32.0);
+  EXPECT_EQ(guard.task(32.0), ChargeTask::kRunning);
+
+  dp::ChargeGuard refused(0.0);  // Charge 1 refused again after the clear: the call ends
+  refused.report(0, 0.0);
+  refused.dock_sent(1.0);
+  refused.report(0, 20.0);
+  EXPECT_EQ(refused.task(20.0), ChargeTask::kDockCalled);
+  refused.dock_answered(true, 21.0);
+  EXPECT_EQ(refused.task(21.0), ChargeTask::kNone);
+}
+
+TEST(ChargeGuard, IdleReportsDoNotEndADockCallStillWaitingForItsAnswer)
+{
+  dp::ChargeGuard guard(5.0);
+  guard.report(0, 0.0);
+  guard.dock_sent(1.0);
+  guard.report(0, 7.0);  // more than settle_sec after the request, no answer yet
+  EXPECT_EQ(guard.task(7.0), ChargeTask::kDockCalled);
+  guard.dock_answered(false, 8.0);  // then idle reports for settle_sec after the answer end it
+  guard.report(0, 13.0);
+  EXPECT_EQ(guard.task(13.0), ChargeTask::kDockCalled);
+  guard.report(0, 13.1);
+  EXPECT_EQ(guard.task(13.1), ChargeTask::kNone);
+}
+
 TEST(ChargeGuard, RobotWithoutAChargeReportHoldsTillUndock)
 {
   dp::ChargeGuard guard(5.0);
@@ -204,6 +248,27 @@ TEST(ChargeTexts, TasksAndFaults)
     dp::faults_text(charge),
     "0x940A charge_departure_timeout (ERROR), 0x9411 charge_motion_state_error (ERROR)");
   EXPECT_TRUE(dp::charge_faults({}).empty());
+}
+
+TEST(ChargeClear, OnlyWhileIdleOrInError)
+{
+  EXPECT_TRUE(dp::charge_clear_allowed(0));
+  EXPECT_TRUE(dp::charge_clear_allowed(4));
+  for (int busy : {1, 2, 3, 5, 6}) {  // the task runs, the robot charges or is on the dock
+    EXPECT_FALSE(dp::charge_clear_allowed(busy)) << busy;
+  }
+  EXPECT_FALSE(dp::charge_clear_allowed(7));   // unknown
+  EXPECT_FALSE(dp::charge_clear_allowed(-1));  // not reported
+}
+
+TEST(ChargeClear, RefusedAsNotAllowed)
+{
+  EXPECT_TRUE(dp::charge_start_not_allowed(0xE008, "Not allowed operation"));
+  EXPECT_TRUE(dp::charge_start_not_allowed(0xE008, ""));
+  EXPECT_TRUE(dp::charge_start_not_allowed(0xE009, "not allowed operation"));  // the text
+  EXPECT_FALSE(dp::charge_start_not_allowed(0xE007, "No operation permission"));
+  EXPECT_FALSE(dp::charge_start_not_allowed(0xE009, "operation failure"));
+  EXPECT_FALSE(dp::charge_start_not_allowed(-1, "no answer from the robot in 3.0 s"));
 }
 
 TEST(ChargeTexts, AFaultDoesNotHideTheHandsOff)

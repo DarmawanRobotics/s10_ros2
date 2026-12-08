@@ -61,8 +61,16 @@ namespace charge
 {
 constexpr int kStop = 0;
 constexpr int kStart = 1;
-constexpr int kClear = 2;  // forced reset: cuts the current; never sent by the driver
+// Forced reset: clears the charge task (its error) and cuts the charging current. The driver
+// sends it only from dock, while the robot reports idle or error (charge_clear_allowed).
+constexpr int kClear = 2;
 }  // namespace charge
+
+// General error codes of the call status response (ErrorCode).
+namespace error_code
+{
+constexpr int kNotAllowed = 0xE008;  // "operation not allowed" (the S10: "Not allowed operation")
+}  // namespace error_code
 
 // A request to the robot.
 struct Request
