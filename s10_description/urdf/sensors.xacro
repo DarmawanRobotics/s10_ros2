@@ -4,8 +4,8 @@
   "Sensor Coordinates" (body frame, mm). The manual gives the LiDAR rotations (yaw, pitch, roll);
   it gives none for the IMU and the cameras.
 
-  /LIDAR/POINTS is one merged cloud published by the robot; its header frame is not documented:
-  check it on the robot (README, "Verify on the robot"). DEEP Robotics' own URDF places the IMU
+  /LIDAR/POINTS is one merged cloud published by the robot; its header frame, not documented, is
+  lidar_link (read on the robot, below). DEEP Robotics' own URDF places the IMU
   and the LiDARs slightly differently (imu_link 0.0075 -0.0373 0.0556, rpy 1.57 1.57 0; LiDARs
   at x +-0.22341 without the pitch).
 -->

@@ -254,3 +254,17 @@ TEST(Models, Table)
   EXPECT_EQ(dp::gait_text(0x3003), "stair (navigation)");
   EXPECT_EQ(dp::usage_mode_text(1), "navigation");
 }
+
+TEST(Models, Standing)
+{
+  const auto * s10 = dp::find_model("s10");
+  const auto * m20s = dp::find_model("m20s");
+  ASSERT_NE(s10, nullptr);
+  ASSERT_NE(m20s, nullptr);
+  EXPECT_TRUE(dp::is_standing(*s10, 1));    // stand
+  EXPECT_TRUE(dp::is_standing(*s10, 17));   // RL control, entered by itself after the stand
+  EXPECT_TRUE(dp::is_standing(*m20s, 17));
+  EXPECT_FALSE(dp::is_standing(*s10, 4));   // sit
+  EXPECT_FALSE(dp::is_standing(*s10, -2));  // soft emergency stop: stand_up stands it again
+  EXPECT_FALSE(dp::is_standing(*s10, 0));   // idle, also before the first Basic Status
+}

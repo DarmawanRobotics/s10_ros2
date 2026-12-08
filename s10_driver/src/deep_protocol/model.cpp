@@ -95,6 +95,12 @@ bool model_matches(const ModelInfo & model, const std::string & reported)
          model.model_ids.end();
 }
 
+bool is_standing(const ModelInfo & model, int motion_state)
+{
+  return std::find(model.standing_states.begin(), model.standing_states.end(), motion_state) !=
+         model.standing_states.end();
+}
+
 std::string motion_state_text(int state)
 {
   switch (state) {
