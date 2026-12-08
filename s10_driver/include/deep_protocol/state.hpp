@@ -83,9 +83,12 @@ enum class Report { kNone, kBasic, kMotion, kDevice, kAbnormal, kNavigation };
 // Applies a status report to `state`; kNone when `message` is not a status report.
 Report apply_report(const Message & message, RobotState & state);
 
-// Charge (basic status) as the contract's charge_state: idle, docking, charging, undocking,
-// error; "" when unknown.
+// Charge (basic status) as the contract's charge_state: idle, docking, charging (on the dock),
+// line_charging (by cable, off the dock), undocking, error; "" when unknown.
 std::string charge_state_text(int charge);
+
+// True while the robot reports a charging current: on the dock (Charge 2) or by cable (6).
+bool charge_powered(int charge);
 
 // Faults as one line: "0x8101 low_battery (WARN), ..."; "" when none.
 std::string faults_text(const std::vector<Fault> & faults);
