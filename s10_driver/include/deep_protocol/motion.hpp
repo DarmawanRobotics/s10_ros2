@@ -1,10 +1,11 @@
 // The driver's velocity and odometry logic, free of ROS and of the link: the clamp, the
-// command timeout and the planar dead reckoning.
+// command timeout, when a command is sent, and the planar dead reckoning.
 //
 // Shared with the other DEEP Robotics driver repository (s10_ros2 / m20s_ros2): change both.
 #ifndef DEEP_PROTOCOL__MOTION_HPP_
 #define DEEP_PROTOCOL__MOTION_HPP_
 
+#include <limits>
 #include <optional>
 
 namespace deep_protocol
@@ -48,6 +49,39 @@ private:
   bool have_{false};
   Velocity last_;
   double stamp_{0.0};
+};
+
+// When a velocity command leaves with send_on_command (the protocol path): each command as it
+// comes, at most one send per `min_gap` (the robot's rate), a stop never held, and a keepalive
+// while no command comes. The pacer only decides when: what leaves is always the gate's output
+// (VelocityGate), so cmd_timeout and zero_hold act as with a send at every control tick.
+class SendPacer
+{
+public:
+  // min_gap: s from one send to the next. keepalive: s without a send before the gate's output
+  // is sent again (1 / control_frequency). tick: s between two on_tick calls; a keepalive is due
+  // at the tick nearest to `keepalive` after the last send (min_gap still holds). Negative
+  // values count as 0.
+  SendPacer(double min_gap, double keepalive, double tick);
+  // A command (clamped) came at `now`; true: send now. A zero after a motion command is never
+  // held. Any other command (a zero after a zero too) is sent when min_gap has passed since the
+  // last send, else held: on_tick sends the gate's output when the gap ends.
+  bool on_command(const Velocity & v, double now);
+  // A control tick at `now`; true: send now, a held command whose gap has ended or a keepalive.
+  bool on_tick(double now);
+  // `v`, the gate's output, left at `now`.
+  void sent(const Velocity & v, double now);
+  // Nothing held any more (the gate has nothing to send); the last send still counts.
+  void reset();
+  bool holding() const {return holding_;}
+
+private:
+  double min_gap_;
+  double keepalive_;
+  double tick_;
+  bool holding_{false};
+  bool stopped_{true};  // the last send was a zero, or nothing was sent
+  double last_sent_{-std::numeric_limits<double>::infinity()};
 };
 
 // Planar odometry from body velocities; the heading from an absolute yaw when there is one

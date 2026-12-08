@@ -70,6 +70,42 @@ bool VelocityGate::moving(double now) const
   return have_ && now - stamp_ <= cmd_timeout_ && !is_zero(last_);
 }
 
+SendPacer::SendPacer(double min_gap, double keepalive, double tick)
+: min_gap_(std::max(0.0, min_gap)), keepalive_(std::max(0.0, keepalive)),
+  tick_(std::max(0.0, tick))
+{
+}
+
+bool SendPacer::on_command(const Velocity & v, double now)
+{
+  if ((is_zero(v) && !stopped_) || now - last_sent_ >= min_gap_) {
+    return true;
+  }
+  holding_ = true;
+  return false;
+}
+
+bool SendPacer::on_tick(double now)
+{
+  const double since = now - last_sent_;
+  if (since < min_gap_) {
+    return false;
+  }
+  return holding_ || since >= keepalive_ - tick_ / 2.0;
+}
+
+void SendPacer::sent(const Velocity & v, double now)
+{
+  last_sent_ = now;
+  stopped_ = is_zero(v);
+  holding_ = false;
+}
+
+void SendPacer::reset()
+{
+  holding_ = false;
+}
+
 double wrap_angle(double angle)
 {
   angle = std::fmod(angle + M_PI, 2.0 * M_PI);
