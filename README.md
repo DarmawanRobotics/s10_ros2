@@ -268,9 +268,8 @@ Check the running driver with `scripts/check_driver.py --namespace s10` in Dharm
 
 Written from the guides only. On the first robot, check and note:
 
-- [ ] Which computer runs the packages (the user computer, NOS `10.21.33.106` on the Pro);
-      `/IMU` and `/LIDAR/POINTS` are visible there (`ros2 topic hz`), with the default DDS
-      domain. If `/IMU` is not, set `imu_source: protocol`.
+- [x] `/IMU` and `/LIDAR/POINTS` are visible on the user computer (confirmed on the robot).
+- [ ] Which computer runs the packages (the user computer, NOS `10.21.33.106` on the Pro).
 - [ ] TLS handshake on `10.21.33.103:30003` with OpenSSL defaults (TLS version, cipher); the
       certificate (`openssl s_client -connect 10.21.33.103:30003 -showcerts`) and, to check it,
       `tls_verify: true` with that certificate as `tls_ca_file`.
