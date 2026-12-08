@@ -161,7 +161,7 @@ ros2 service call /s10/sit_down std_srvs/srv/Trigger
 | `charge_state` | `std_msgs/String` | latched; `idle`, `docking`, `charging`, `undocking`, `error` |
 | `stand_up` (srv) | `std_srvs/Trigger` | Navigation usage mode, stand (RL control follows by itself; skipped when already standing, where the robot does not answer it), flat navigation gait |
 | `sit_down` (srv) | | zero, then sit |
-| `emergency_stop` (srv) | | zero, then the soft emergency stop (MotionParam `-2`); always accepted; without the link `success: false`: use the hardware stop |
+| `emergency_stop` (srv) | | zero, then the soft emergency stop (MotionParam `-2`); always accepted; without the link `success: false`: use the hardware stop; then no drive command takes control until `stand_up` or `control_right` |
 | `control_right` (srv) | | the protocol has no control arbitration: sets the Navigation usage mode, message `no arbitration ...` |
 | `dock`, `undock` (srv) | | the vendor's auto-charge: start (`Charge` 1), stop (`Charge` 0) |
 | `flat_gait`, `stairs_gait` (srv) | | gaits `0x3002`, `0x3003`; refused while the robot moves (the guide: switch only when stopped, and before the stairs) |
@@ -175,18 +175,24 @@ switches the mode takes control away.
 **Taking control on a drive command** (`take_control_on_cmd_vel`, on by default). A robot stood
 up by the vendor remote or another tool stands in RL control in the regular usage mode. Without
 control, a `cmd_vel` above 0.1 m/s or rad/s on one axis (never a stick at rest or noise) takes
-control when all of these hold: the link and a basic status; a standing state (stand or RL
-control: never after a soft emergency stop, nor sitting, idle or damping, which need `stand_up`);
-no hardware emergency stop; the robot stopped (measured at most 0.05 m/s and rad/s, so no other
-controller drives it); no stand, sit or gait call running; no failed take and no `emergency_stop`
-within `take_control_retry_sec`. The driver then sets the Navigation usage mode and, when the
-robot has no navigation gait, flat navigation `0x3002` (stair navigation `0x3003` from the regular
-stair gait), off the `cmd_vel` callback. That command and the ones during the take are dropped
-(about 2 to 4 s: the robot answers each request in 1 to 2 s); the next ones drive once the robot
-reports Navigation Mode, so the stick stays pushed. An `emergency_stop` during a take stops it
-before its next request, and the robot's state is checked again before the gait. The log says
-why a command is ignored (`cmd_vel ignored: not standing (sit): stand_up first`) and, once per
-take, what it set.
+control when all of these hold: the link, with a basic status and a motion report received on
+this connection, after the last `stand_up`, `sit_down`, `emergency_stop`, `control_right`, `dock`
+or `undock` (none while one runs), and a motion report within 0.5 s; a standing state (stand or
+RL control: never after a soft emergency stop, nor sitting, idle or damping, which need
+`stand_up`); no hardware emergency stop; the robot stopped (measured at most 0.05 m/s and rad/s,
+so no other controller drives it); no stand, sit or gait call running; no `emergency_stop` since
+the last successful `stand_up` or `control_right`; no failed take within
+`take_control_retry_sec`. The driver then sets the Navigation usage mode, checks the robot's
+state again and, when the robot has no navigation gait, sets flat navigation `0x3002` (stair
+navigation `0x3003` from the regular stair gait), off the `cmd_vel` callback. That command and
+the ones during the take are dropped (about 2 to 4 s: the robot answers each request in 1 to
+2 s); the next ones drive once the robot reports Navigation Mode, so the stick stays pushed. A
+take that fails or stops after its usage mode request does not give control, even in Navigation
+Mode: `cmd_vel` stays dropped (`diagnostics` WARN, `taking control did not finish`) until a
+later take finishes (a drive command after `take_control_retry_sec`, by the same rules) or
+`stand_up` / `control_right` succeeds. An `emergency_stop` during a take stops it before its
+next request. The log says why a command is ignored (`cmd_vel ignored: not standing (sit):
+stand_up first`), why a take failed and, once per take, what it set.
 
 **Behaviour.**
 - Starts without the robot: logs once (`waiting for the robot`), `diagnostics` ERROR with
@@ -209,7 +215,7 @@ take, what it set.
 | `heartbeat_rate` | `2.0` | Hz, at least 1 |
 | `link_timeout`, `reconnect_period`, `connect_timeout` | `1.0`, `1.0`, `2.0` | s |
 | `request_timeout`, `stand_timeout` | `3.0`, `15.0` | s: the robot's answer to a command; standing |
-| `take_control_on_cmd_vel`, `take_control_retry_sec` | `true`, `2.0` | without control, a drive command takes it while the robot stands (Control above); s without a take after a failed take or `emergency_stop` |
+| `take_control_on_cmd_vel`, `take_control_retry_sec` | `true`, `2.0` | without control, a drive command takes it while the robot stands (Control above); s without a take after a failed take (after `emergency_stop`: none until `stand_up` or `control_right`) |
 | `velocity_via`, `nav_cmd_topic` | `protocol`, `/NAV_CMD` | `topic` needs `-DWITH_DRDDS=ON` |
 | `control_frequency` | `20.0` | Hz, velocity commands (`topic`: 10 Hz) |
 | `cmd_timeout`, `zero_hold` | `0.5`, `1.0` | s without `cmd_vel` before zero; s of zeros before the driver stops sending |
@@ -307,7 +313,8 @@ Written from the guides only. On the first robot, check and note:
 - [ ] Taking control on a drive command: on a robot stood up by another tool (RL control,
       regular, basic gait), a pushed stick sets the Navigation usage mode and the flat
       navigation gait, and the robot drives after the take; nothing is sent while it sits or
-      after `emergency_stop`.
+      after `emergency_stop`. Whether `MotionState` changes before the robot answers a sit or
+      soft stop (a take waits for the reports after the answer only).
 - [ ] Velocity command units and signs: +X forward, +Y left, +Yaw counter-clockwise, in m/s and
       rad/s, accepted at 20 Hz; the robot stops on zero.
 - [ ] Motion report `LinearX`, `LinearY`, `AngularZ`: body frame, units, signs (`odom` follows a
