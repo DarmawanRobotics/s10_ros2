@@ -23,6 +23,8 @@
     max_vx: 1.67                # m/s, the clamp (the guide's velocity command range)
     max_vy: 0.4                 # m/s
     max_wz: 1.0                 # rad/s
+    take_control_on_cmd_vel: true  # no control: a drive command takes it while the robot stands
+    take_control_retry_sec: 2.0 # s without a take after a failed take or emergency_stop
 
     odom_frame: odom
     base_frame: base_link
