@@ -47,9 +47,9 @@ V1.0.3-0 of the Lynx S10, without a robot at hand: everything only the robot can
 - `cmd_vel` → the protocol's velocity command (`0x00110002`, real units, Navigation Mode),
   clamped to the guide's ranges (±1.67 m/s, ±0.4 m/s, ±1.0 rad/s); zero after `cmd_timeout`.
   Optionally the robot's `/NAV_CMD` topic at 10 Hz instead (`drdds/msg/NavCmd`, a build option).
-- `stand_up` does every vendor step (Navigation usage mode, stand, flat navigation gait
-  `0x3002`); `sit_down`, `emergency_stop` (soft stop), `control_right`, `dock` and `undock`
-  (the vendor's auto-charge), `flat_gait` and `stairs_gait`.
+- `stand_up` does every vendor step (Navigation usage mode, stand unless already standing, flat
+  navigation gait `0x3002`); `sit_down`, `emergency_stop` (soft stop), `control_right`, `dock`
+  and `undock` (the vendor's auto-charge), `flat_gait` and `stairs_gait`.
 - Starts without the robot, reconnects by itself, sends zero and closes on shutdown.
 - The protocol (framing, JSON, state, TLS transport, client, velocity and odometry logic) is a
   ROS-free C++ library (`deep_protocol`) with gtests: frames, the guide's JSON, and a fake robot
@@ -157,7 +157,7 @@ ros2 service call /s10/sit_down std_srvs/srv/Trigger
 | `joint_states` | `sensor_msgs/JointState` | 10 Hz, the 16 joint angles, names as in the URDF |
 | `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz, status `s10/driver`: `connected`, `control`, `mode`, `faults`, `model`, `firmware` (and `transport`, `velocity_via`, `charge`, `messages_received`) |
 | `charge_state` | `std_msgs/String` | latched; `idle`, `docking`, `charging`, `undocking`, `error` |
-| `stand_up` (srv) | `std_srvs/Trigger` | Navigation usage mode, stand (RL control follows by itself), flat navigation gait |
+| `stand_up` (srv) | `std_srvs/Trigger` | Navigation usage mode, stand (RL control follows by itself; skipped when already standing, where the robot does not answer it), flat navigation gait |
 | `sit_down` (srv) | | zero, then sit |
 | `emergency_stop` (srv) | | zero, then the soft emergency stop (MotionParam `-2`); always accepted; without the link `success: false`: use the hardware stop |
 | `control_right` (srv) | | the protocol has no control arbitration: sets the Navigation usage mode, message `no arbitration ...` |
@@ -279,6 +279,9 @@ Written from the guides only. On the first robot, check and note:
 - [ ] The codes: the call status response arrives for usage mode, motion state, gait and
       charging (Type and Command as sent), `ErrorCode` 0.
 - [ ] `stand_up`: the motion state reached after the stand (1 or 17), then the gait `0x3002`.
+- [x] Usage mode and gait calls are answered; the gaits `0x3002` and `0x3003` switch while
+      standing. A stand while in RL control (17) gets no answer, so `stand_up` skips it there
+      (CD1 PRO).
 - [ ] Velocity command units and signs: +X forward, +Y left, +Yaw counter-clockwise, in m/s and
       rad/s, accepted at 20 Hz; the robot stops on zero.
 - [ ] Motion report `LinearX`, `LinearY`, `AngularZ`: body frame, units, signs (`odom` follows a
@@ -287,9 +290,8 @@ Written from the guides only. On the first robot, check and note:
       else `integrate`.
 - [ ] IMU mounting: the manual gives no rotation (`imu_rpy` 0 0 0); DEEP Robotics' URDF has
       `1.57 1.57 0` and another position. Compare `/IMU` gravity with the robot standing level.
-- [ ] `/LIDAR/POINTS` header `frame_id` (`ros2 topic echo /LIDAR/POINTS --field header.frame_id
-      --once`): add it to the URDF if it is not one of its frames, and write it in the Dharma
-      robot folder (`sensors.lidar.main.frame`).
+- [x] `/LIDAR/POINTS` header `frame_id`: `lidar_link` (read on the CD1 PRO), in the URDF
+      (= `base_link` within 1 mm) and in the Dharma robot folder (`sensors.lidar.main.frame`).
 - [ ] LiDAR mounting: yaw -3.14159, pitch -1.5707 (front) from the manual, against the cloud.
 - [ ] Joint angles in radians, in the order of the manual; the wheel entry is an angle.
 - [ ] `BatteryLevel` in % (0..100); `charge` per battery.
