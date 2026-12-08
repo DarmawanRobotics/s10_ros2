@@ -25,6 +25,7 @@
     max_wz: 1.0                 # rad/s
     take_control_on_cmd_vel: true  # no control: a drive command takes it while the robot stands
     take_control_retry_sec: 2.0 # s after a failed take (emergency_stop: stand_up or control_right)
+    charge_settle_sec: 5.0      # s hands off after the vendor's charge task (cmd_vel, take, calls)
 
     odom_frame: odom
     base_frame: base_link
