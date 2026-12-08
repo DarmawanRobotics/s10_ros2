@@ -84,9 +84,10 @@ private:
 std::string charge_task_text(int charge);
 
 // Whether a dock call may clear the vendor's charge task with Charge 2 (the forced reset, which
-// cuts the charging current) while the robot reports `charge`: only idle (0) and error (4).
-// Never while its task runs (1 docking, 2 charging, 3 undocking, 5 on the dock, 6 charging by
-// cable), for an unknown value, or without a reported Charge (-1).
+// cuts the charging current) while the robot reports `charge`: only a task in error (4). Never
+// while its task runs (1 docking, 2 charging, 3 undocking, 5 on the dock, 6 charging by cable),
+// while idle (0: a task the robot has started may not show yet), for an unknown value, or
+// without a reported Charge (-1).
 bool charge_clear_allowed(int charge);
 
 // Whether the robot refused Charge 1 as an operation it does not allow now (ErrorCode 0xE008,

@@ -1,6 +1,7 @@
 // Shared with the other DEEP Robotics driver repository (s10_ros2 / m20s_ros2): change both.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -116,45 +117,98 @@ TEST(SendPacer, AStopLeavesAtOnce)
   dp::SendPacer pacer(0.02, 0.05, 0.01);
   EXPECT_TRUE(pacer.on_command({0.3, 0.0, 0.0}, 10.0));  // nothing sent before: at once
   pacer.sent({0.3, 0.0, 0.0}, 10.0);
-  EXPECT_TRUE(pacer.on_command({}, 10.004));  // a zero after a motion, inside the gap: at once
+  EXPECT_TRUE(pacer.on_command({0.4, 0.0, 0.0}, 10.002));  // the burst's second token
+  pacer.sent({0.4, 0.0, 0.0}, 10.002);
+  EXPECT_TRUE(pacer.on_command({}, 10.004));  // a zero after a motion, no token left: at once
   pacer.sent({}, 10.004);
   EXPECT_FALSE(pacer.holding());
-  EXPECT_FALSE(pacer.on_command({0.2, 0.0, 0.0}, 10.010));  // the gap counts from the stop
-  EXPECT_FALSE(pacer.on_tick(10.020));
+  EXPECT_FALSE(pacer.on_command({0.2, 0.0, 0.0}, 10.010));  // the stop took what was left
+  EXPECT_FALSE(pacer.on_tick(10.020));  // 0.8 token
   EXPECT_TRUE(pacer.on_tick(10.030));
 }
 
-TEST(SendPacer, ACommandInsideTheGapIsHeldThenSent)
+TEST(SendPacer, ACommandWithoutATokenIsHeldThenSent)
 {
   dp::VelocityGate gate(0.5, 1.0);
   dp::SendPacer pacer(0.02, 0.05, 0.01);
-  gate.command({0.3, 0.0, 0.0}, 1.000);
-  ASSERT_TRUE(pacer.on_command({0.3, 0.0, 0.0}, 1.000));
+  const auto command = [&](double vx, double t) {
+      gate.command({vx, 0.0, 0.0}, t);
+      return pacer.on_command({vx, 0.0, 0.0}, t);
+    };
+  ASSERT_TRUE(command(0.3, 1.000));  // a full bucket: two at once
   pacer.sent(*gate.output(1.000), 1.000);
+  ASSERT_TRUE(command(0.35, 1.004));
+  pacer.sent(*gate.output(1.004), 1.004);
 
-  gate.command({0.4, 0.0, 0.0}, 1.008);  // inside the gap: held
-  EXPECT_FALSE(pacer.on_command({0.4, 0.0, 0.0}, 1.008));
+  EXPECT_FALSE(command(0.4, 1.008));  // no token left: held
   EXPECT_TRUE(pacer.holding());
-  gate.command({0.5, 0.0, 0.0}, 1.012);  // a newer one replaces it in the gate
-  EXPECT_FALSE(pacer.on_command({0.5, 0.0, 0.0}, 1.012));
-  EXPECT_FALSE(pacer.on_tick(1.015));  // the gap has not ended
-  ASSERT_TRUE(pacer.on_tick(1.025));   // it has: the gate's output, the latest command
+  EXPECT_FALSE(command(0.5, 1.012));  // a newer one replaces it in the gate
+  EXPECT_FALSE(pacer.on_tick(1.015));  // 0.75 token
+  ASSERT_TRUE(pacer.on_tick(1.025));   // 1.25: the gate's output, the latest command
   EXPECT_DOUBLE_EQ(gate.output(1.025)->vx, 0.5);
   pacer.sent(*gate.output(1.025), 1.025);
   EXPECT_FALSE(pacer.holding());
   EXPECT_FALSE(pacer.on_tick(1.035));  // nothing held, no keepalive due
 
-  EXPECT_TRUE(pacer.on_command({0.6, 0.0, 0.0}, 1.046));  // the gap has passed: at once
+  EXPECT_TRUE(command(0.6, 1.046));  // a token again: at once
 }
 
-TEST(SendPacer, AZeroAfterAZeroWaitsForTheGap)
+TEST(SendPacer, AZeroAfterAZeroWaitsForAToken)
 {
   // The robot was sent a stop already: more zeros keep to the robot's rate.
   dp::SendPacer pacer(0.02, 0.05, 0.01);
   pacer.sent({}, 5.0);
-  EXPECT_FALSE(pacer.on_command({}, 5.005));
-  EXPECT_FALSE(pacer.on_tick(5.010));
-  EXPECT_TRUE(pacer.on_tick(5.030));
+  EXPECT_TRUE(pacer.on_command({}, 5.001));  // the burst's second token
+  pacer.sent({}, 5.001);
+  EXPECT_FALSE(pacer.on_command({}, 5.005));  // none left: held
+  EXPECT_FALSE(pacer.on_tick(5.015));
+  EXPECT_TRUE(pacer.on_tick(5.025));
+}
+
+TEST(SendPacer, AJitteredStickAtTheRateLeavesOnReceipt)
+{
+  // A stick at 1 / min_gap (50 Hz) on a 20 ms schedule, each command up to 2 ms early or late,
+  // then two bunched by the network: each leaves on receipt, none waits for a tick or is
+  // replaced by the next. A hard gap from the last send held two thirds of them.
+  Commands commands;
+  for (int i = 0; i < 100; ++i) {
+    const double t = 0.003 + 0.02 * i + 0.002 * std::sin(1.7 * i);
+    commands.push_back({t, {0.3 + 0.001 * i, 0.0, 0.0}});
+  }
+  const double last = commands.back().first;
+  commands.push_back({last + 0.030, {0.5, 0.0, 0.0}});
+  commands.push_back({last + 0.031, {0.6, 0.0, 0.0}});
+  const auto sends = paced(commands, last + 0.1);
+  for (std::size_t i = 0; i < commands.size(); ++i) {
+    const auto & [t, v] = commands[i];
+    const bool on_receipt = std::any_of(
+      sends.begin(), sends.end(), [t = t, vx = v.vx](const Sent & s) {
+        return s.t == t && s.v.vx == vx;
+      });
+    EXPECT_TRUE(on_receipt) << i;
+  }
+}
+
+TEST(SendPacer, TheRateStaysCapped)
+{
+  // A source at 200 Hz: about 1 / min_gap sends a second, never more than kSendBurst +
+  // 1 / min_gap in any second; each the latest command.
+  Commands commands;
+  for (int i = 0; i < 600; ++i) {  // 3 s
+    commands.push_back({0.001 + 0.005 * i, {0.1 + 0.0001 * i, 0.0, 0.0}});
+  }
+  const auto sends = paced(commands, 3.0);
+  std::size_t most = 0;
+  for (std::size_t i = 0, j = 0; i < sends.size(); ++i) {
+    while (sends[i].t - sends[j].t >= 1.0) {
+      ++j;
+    }
+    most = std::max(most, i - j + 1);
+  }
+  EXPECT_LE(most, 52u);
+  EXPECT_GE(most, 50u);
+  EXPECT_GE(sends.size(), 148u);  // 50 a second over 3 s, plus the burst
+  EXPECT_LE(sends.size(), 152u);
 }
 
 TEST(SendPacer, KeepaliveOnlyAfterSilence)

@@ -10,6 +10,9 @@ namespace deep_protocol
 namespace
 {
 
+// A token less a rounding error: one due at a control tick is there at that tick.
+constexpr double kOneToken = 1.0 - 1e-9;
+
 double clamp_axis(double value, double limit)
 {
   if (!std::isfinite(value)) {
@@ -76,9 +79,17 @@ SendPacer::SendPacer(double min_gap, double keepalive, double tick)
 {
 }
 
+double SendPacer::tokens(double now) const
+{
+  if (!(min_gap_ > 0.0)) {
+    return kSendBurst;
+  }
+  return std::min(kSendBurst, tokens_ + (now - last_sent_) / min_gap_);
+}
+
 bool SendPacer::on_command(const Velocity & v, double now)
 {
-  if ((is_zero(v) && !stopped_) || now - last_sent_ >= min_gap_) {
+  if ((is_zero(v) && !stopped_) || tokens(now) >= kOneToken) {
     return true;
   }
   holding_ = true;
@@ -87,15 +98,15 @@ bool SendPacer::on_command(const Velocity & v, double now)
 
 bool SendPacer::on_tick(double now)
 {
-  const double since = now - last_sent_;
-  if (since < min_gap_) {
+  if (tokens(now) < kOneToken) {
     return false;
   }
-  return holding_ || since >= keepalive_ - tick_ / 2.0;
+  return holding_ || now - last_sent_ >= keepalive_ - tick_ / 2.0;
 }
 
 void SendPacer::sent(const Velocity & v, double now)
 {
+  tokens_ = std::max(0.0, tokens(now) - 1.0);
   last_sent_ = now;
   stopped_ = is_zero(v);
   holding_ = false;

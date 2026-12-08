@@ -143,7 +143,7 @@ std::string charge_task_text(int charge)
 
 bool charge_clear_allowed(int charge)
 {
-  return charge == kChargeIdle || charge == kChargeError;
+  return charge == kChargeError;
 }
 
 bool charge_start_not_allowed(int error_code, const std::string & message)

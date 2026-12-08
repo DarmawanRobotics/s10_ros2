@@ -250,10 +250,10 @@ TEST(ChargeTexts, TasksAndFaults)
   EXPECT_TRUE(dp::charge_faults({}).empty());
 }
 
-TEST(ChargeClear, OnlyWhileIdleOrInError)
+TEST(ChargeClear, OnlyATaskInError)
 {
-  EXPECT_TRUE(dp::charge_clear_allowed(0));
   EXPECT_TRUE(dp::charge_clear_allowed(4));
+  EXPECT_FALSE(dp::charge_clear_allowed(0));  // idle: a task just started may not show yet
   for (int busy : {1, 2, 3, 5, 6}) {  // the task runs, the robot charges or is on the dock
     EXPECT_FALSE(dp::charge_clear_allowed(busy)) << busy;
   }
