@@ -50,6 +50,11 @@ V1.0.3-0 of the Lynx S10, without a robot at hand: everything only the robot can
 - `stand_up` does every vendor step (Navigation usage mode, stand unless already standing, flat
   navigation gait `0x3002`); `sit_down`, `emergency_stop` (soft stop), `control_right`, `dock`
   and `undock` (the vendor's auto-charge), `flat_gait` and `stairs_gait`.
+- Without control, a drive command takes it while the robot stands (Navigation usage mode and a
+  navigation gait): a robot stood up by the vendor remote or another tool drives as well.
+- Hands off during the vendor's auto-charge: from `dock` until the robot reports idle again and
+  `charge_settle_sec` after, no `cmd_vel` (no zero either), no take of control, no stand, sit,
+  gait or usage mode call; `emergency_stop` and `undock` pass.
 - Starts without the robot, reconnects by itself, sends zero and closes on shutdown.
 - The protocol (framing, JSON, state, TLS transport, client, velocity and odometry logic) is a
   ROS-free C++ library (`deep_protocol`) with gtests: frames, the guide's JSON, and a fake robot
@@ -150,24 +155,85 @@ ros2 service call /s10/sit_down std_srvs/srv/Trigger
 
 | Name | Type | Notes |
 |---|---|---|
-| `cmd_vel` (sub) | `geometry_msgs/Twist` | body frame; clamped to `max_vx`, `max_vy`, `max_wz`; zero after `cmd_timeout`, then nothing; ignored while control is not held |
+| `cmd_vel` (sub) | `geometry_msgs/Twist` | body frame; clamped to `max_vx`, `max_vy`, `max_wz`; zero after `cmd_timeout`, then nothing; ignored while control is not held (then a drive command takes control if the robot stands, see Control), and during the vendor's charge task (see Charging) |
 | `odom` | `nav_msgs/Odometry` | 50 Hz; `odom` → `base_link`; twist from the motion report, pose integrated (heading from the IMU); covariances set; no TF unless `publish_tf` |
 | `imu` | `sensor_msgs/Imu` | `/IMU` (200 Hz) republished in `imu_link` |
 | `battery` | `sensor_msgs/BatteryState` | 1 Hz; voltage, percentage, temperature; CHARGING while charging; `present` false without the link |
 | `joint_states` | `sensor_msgs/JointState` | 10 Hz, the 16 joint angles, names as in the URDF |
-| `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz, status `s10/driver`: `connected`, `control`, `mode`, `faults`, `model`, `firmware` (and `transport`, `velocity_via`, `charge`, `messages_received`) |
-| `charge_state` | `std_msgs/String` | latched; `idle`, `docking`, `charging`, `undocking`, `error` |
+| `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz, status `s10/driver`: `connected`, `control`, `mode`, `faults`, `model`, `firmware` (and `transport`, `velocity_via`, `charge`, `messages_received`); WARN `control not held: <why>` during the vendor's charge task (ERROR `fault: <faults>; control not held: <why>` while the robot lists a fault) |
+| `charge_state` | `std_msgs/String` | latched; `idle`, `docking`, `charging` (by cable too), `undocking`, `error` (also on the dock without current) |
 | `stand_up` (srv) | `std_srvs/Trigger` | Navigation usage mode, stand (RL control follows by itself; skipped when already standing, where the robot does not answer it), flat navigation gait |
 | `sit_down` (srv) | | zero, then sit |
-| `emergency_stop` (srv) | | zero, then the soft emergency stop (MotionParam `-2`); always accepted; without the link `success: false`: use the hardware stop |
+| `emergency_stop` (srv) | | zero, then the soft emergency stop (MotionParam `-2`); always accepted; without the link `success: false`: use the hardware stop; then no drive command takes control until `stand_up` or `control_right` |
 | `control_right` (srv) | | the protocol has no control arbitration: sets the Navigation usage mode, message `no arbitration ...` |
-| `dock`, `undock` (srv) | | the vendor's auto-charge: start (`Charge` 1), stop (`Charge` 0) |
+| `dock`, `undock` (srv) | | the vendor's auto-charge: `dock` starts it (`Charge` 1) only while the robot reports idle, else answers why (the task, its `0x94xx` faults); `undock` stops it (`Charge` 0), always accepted. See Charging |
 | `flat_gait`, `stairs_gait` (srv) | | gaits `0x3002`, `0x3003`; refused while the robot moves (the guide: switch only when stopped, and before the stairs) |
 
+`stand_up`, `sit_down`, `control_right` and the gaits refuse during the vendor's charge task, with
+the reason (see Charging).
+
 **Control.** The velocity command works only in the robot's Navigation usage mode, so the driver
-holds control while it has the link and the robot reports Navigation Mode. `stand_up` and
-`control_right` set it. Without control `cmd_vel` is dropped, `diagnostics` is WARN, and the gait
-services refuse. A vendor remote or app that switches the mode takes control away.
+holds control while it has the link and the robot reports Navigation Mode, outside the vendor's
+charge task (Charging below: that task sets Navigation Mode too). `stand_up` and `control_right`
+set it, and so does a drive command (below). Without control `cmd_vel` is dropped, `diagnostics`
+is WARN, and the gait services refuse. A vendor remote or app that switches the mode takes
+control away.
+
+**Taking control on a drive command** (`take_control_on_cmd_vel`, on by default). A robot stood up
+by the vendor remote or another tool stands in RL control in the regular usage mode. Without
+control, a `cmd_vel` above 0.1 m/s or rad/s on one axis (never a stick at rest or noise) takes
+control when all of these hold: the link, with a basic status and a motion report received on this
+connection, after the last `stand_up`, `sit_down`, `emergency_stop`, `control_right`, `dock` or
+`undock` (none while one runs), and a motion report within 0.5 s; a standing state (stand or RL
+control: never after a soft emergency stop, nor sitting, idle or damping, which need `stand_up`); no
+hardware emergency stop; the robot stopped (measured at most 0.05 m/s and rad/s, so no other
+controller drives it); no stand, sit, gait or dock call running; no `emergency_stop` since the last
+successful `stand_up` or `control_right`; no failed take within `take_control_retry_sec`; no charge
+task of the vendor (none from `dock` until `charge_settle_sec` after the robot reports idle again,
+see Charging). The driver then sets the Navigation usage mode, checks the robot's state again and,
+when the robot has no navigation gait, sets flat navigation `0x3002` (stair navigation `0x3003` from
+the regular stair gait), off the `cmd_vel` callback. That command and the ones during the take are
+dropped (about 2 to 4 s: the robot answers each request in 1 to 2 s); the next ones drive once the
+robot reports Navigation Mode, so the stick stays pushed. A take that fails or stops after its usage
+mode request does not give control, even in Navigation Mode: `cmd_vel` stays dropped (`diagnostics`
+WARN, `taking control did not finish`) until a later take finishes (a drive command after
+`take_control_retry_sec`, by the same rules) or `stand_up` / `control_right` succeeds. An
+`emergency_stop` or the vendor's charge task during a take stops it before its next request. The log
+says why a command is ignored (`cmd_vel ignored: not standing (sit): stand_up first`), why a take
+failed and, once per take, what it set.
+
+**Charging.** `dock` starts the vendor's auto-charge (`Charge` 1) and the robot's motion host
+runs all of it: it sets the Navigation usage mode itself, walks to the dock and charges; on
+`undock` (`Charge` 0) it leaves the dock, or stops on the way there, and sets the regular usage
+mode a few seconds after the end (3.8 s after a cancel, CD1 PRO). Anything else that moves the
+robot meanwhile breaks the task: velocity commands in the middle of the exit drove the robot
+away until the exit timed out (`0x940A`, `Charge` 4 error), a gait call was accepted in the
+middle of the exit, and a motion state change while charging raises `0x9411`. So the driver
+keeps its hands off from the `dock` call (before `Charge` 1 leaves), while the robot reports any
+`Charge` but 0 (docking, charging, undocking, error, on the dock without current, charging by
+cable), and for `charge_settle_sec` (5 s) after the robot reports idle again:
+
+- `cmd_vel` is dropped, zeros included: nothing is sent at the control rate and no zero on
+  shutdown (log: `cmd_vel ignored: <why>`, every 10 s at most);
+- no take of control;
+- `stand_up`, `sit_down`, `control_right`, `flat_gait`, `stairs_gait` and `dock` refuse, with
+  the reason;
+- `emergency_stop` (people first: it breaks the task, `Charge` 4) and `undock` always pass;
+- `diagnostics` is WARN, `control not held: <why>` (ERROR while the robot lists a fault:
+  `fault: <faults>; control not held: <why>`); the log says when it starts and ends.
+
+`dock` sends `Charge` 1 only while the robot reports idle (`Charge` 0): the robot refused it,
+`Not allowed operation`, while its task ran or was in error, and accepted it in the regular and
+in the Navigation usage mode alike. Before it the driver sends one zero velocity (Dharma's motion
+stops) and nothing else: no usage mode, gait or posture, and never `Charge` 2. A refused `dock`
+ends the hold at once; an accepted one (or one without an answer) holds until the robot reports
+its task, or reports idle for `charge_settle_sec` after the answer (no task started). A robot that
+reports no `Charge` stays held after `dock` until `undock`. After an error (`Charge` 4) the
+vendor remote or app clears it. Once the task is over the robot stands in the regular usage mode
+with the basic gait, like a robot stood up by the vendor remote: a deliberate drive command
+takes control (above), zeros and a stick at rest never do; or `stand_up` / `control_right`.
+Dharma's bridge stands down for the task too (no sticks, navigation paused, the field `off` in the
+app) with `drive.charge_state_topic: charge_state`, set in `dharma_robots/s10/stack.yaml`.
 
 **Behaviour.**
 - Starts without the robot: logs once (`waiting for the robot`), `diagnostics` ERROR with
@@ -175,7 +241,8 @@ services refuse. A vendor remote or app that switches the mode takes control awa
 - Link lost (no status report for `link_timeout`, 1 s): the command is dropped, `diagnostics`
   ERROR, reconnects by itself; no stale command is sent after the reconnect.
 - The driver never moves the robot on its own; only `cmd_vel` and the services move it.
-- SIGINT / SIGTERM: one zero velocity, then the connection closes.
+- SIGINT / SIGTERM: one zero velocity (none during the vendor's charge task), then the
+  connection closes.
 - One control connection: run one driver per robot, and no other protocol client that commands.
 
 <details>
@@ -190,6 +257,8 @@ services refuse. A vendor remote or app that switches the mode takes control awa
 | `heartbeat_rate` | `2.0` | Hz, at least 1 |
 | `link_timeout`, `reconnect_period`, `connect_timeout` | `1.0`, `1.0`, `2.0` | s |
 | `request_timeout`, `stand_timeout` | `3.0`, `15.0` | s: the robot's answer to a command; standing |
+| `take_control_on_cmd_vel`, `take_control_retry_sec` | `true`, `2.0` | without control, a drive command takes it while the robot stands (Control above); s without a take after a failed take (after `emergency_stop`: none until `stand_up` or `control_right`) |
+| `charge_settle_sec` | `5.0` | s the driver keeps its hands off after the robot reports idle again at the end of the vendor's charge task (Charging above); also how long idle reports after an accepted `dock` may come before the robot reports its task |
 | `velocity_via`, `nav_cmd_topic` | `protocol`, `/NAV_CMD` | `topic` needs `-DWITH_DRDDS=ON` |
 | `control_frequency` | `20.0` | Hz, velocity commands (`topic`: 10 Hz) |
 | `cmd_timeout`, `zero_hold` | `0.5`, `1.0` | s without `cmd_vel` before zero; s of zeros before the driver stops sending |
@@ -211,7 +280,7 @@ services refuse. A vendor remote or app that switches the mode takes control awa
 | motion state | `0x00100001` | `0x00200002` | `MotionParam`: 1 stand, 4 sit, -2 soft emergency stop |
 | gait | `0x00100001` | `0x00300002` | `GaitParam`: `0x3002` flat, `0x3003` stairs (navigation) |
 | velocity | `0x00100001` | `0x00110002` | `X`, `Y` (m/s), `Yaw` (rad/s); `Z`, `Roll`, `Pitch` 0; no answer |
-| autonomous charging | `0x00100004` | `0x00100002` | `Charge`: 1 start, 0 stop (2, the forced reset, is never sent) |
+| autonomous charging | `0x00100004` | `0x00100002` | `Charge`: 1 start (only while the robot reports idle), 0 stop (2, the forced reset, is never sent) |
 
 Every request but the velocity command gets the robot's call status response; its `ErrorCode`
 becomes the service's `success` and `message`.
@@ -262,7 +331,12 @@ Check the running driver with `scripts/check_driver.py --namespace s10` in Dharm
   with the link pulled (Ethernet unplugged): the robot's own 2 s heartbeat timeout must stop it.
 - Switch gaits only when the robot stands still, and to `stairs_gait` before the stairs, never
   on them (the guide's rule; the driver refuses while it moves).
+- A drive command takes control back from a vendor remote or app that set the regular usage mode,
+  once the robot stands still: set `take_control_on_cmd_vel: false` where they must keep it.
 - `Charge` 2 (forced charging reset) cuts the charging current; the driver never sends it.
+- During the vendor's auto-charge only `emergency_stop` and `undock` reach the robot (Charging):
+  the vendor's task checks for obstacles (`0x9407`, `0x9408`) and stops on them, so the dock
+  belongs in a room without people, the vendor remote in reach.
 
 ## Verify on the robot
 
@@ -282,6 +356,11 @@ Written from the guides only. On the first robot, check and note:
 - [x] Usage mode and gait calls are answered; the gaits `0x3002` and `0x3003` switch while
       standing. A stand while in RL control (17) gets no answer, so `stand_up` skips it there
       (CD1 PRO).
+- [ ] Taking control on a drive command: on a robot stood up by another tool (RL control,
+      regular, basic gait), a pushed stick sets the Navigation usage mode and the flat
+      navigation gait, and the robot drives after the take; nothing is sent while it sits or
+      after `emergency_stop`. Whether `MotionState` changes before the robot answers a sit or
+      soft stop (a take waits for the reports after the answer only).
 - [ ] Velocity command units and signs: +X forward, +Y left, +Yaw counter-clockwise, in m/s and
       rad/s, accepted at 20 Hz; the robot stops on zero.
 - [ ] Motion report `LinearX`, `LinearY`, `AngularZ`: body frame, units, signs (`odom` follows a
@@ -297,6 +376,19 @@ Written from the guides only. On the first robot, check and note:
 - [ ] `BatteryLevel` in % (0..100); `charge` per battery.
 - [ ] `Charge` 5 (`onPiling`) is "on the dock, no current" (mapped to `error`); `undock` (Charge
       0) makes the robot leave the dock (`undocking`).
+- [x] `Charge` 1 is refused (`0xE008`, `Not allowed operation`) while the vendor's task runs or is
+      in error, and accepted in the regular and in the Navigation usage mode (CD1 PRO). The task
+      sets the Navigation usage mode at its start and the regular one after its end (3.8 s after
+      a cancel during docking, the basic gait).
+- [ ] Hands off during the vendor's task: from `dock` to idle and `charge_settle_sec` after,
+      nothing but `emergency_stop` and `undock` reaches the robot (driver log `hands off: ...`),
+      and a stick push neither moves the robot nor takes control.
+- [ ] A full exit from charging (`undock` while charging, never seen to the end): its end state
+      (`Charge` 0, regular usage mode, basic gait, standing in front of the dock) and how long
+      after `Charge` 0 the robot still changes its state (within `charge_settle_sec`).
+- [ ] Whether `undock` clears `Charge` 4 (error), or only the vendor remote or app does; whether
+      the gait matters for `Charge` 1 (the refusals in the flat navigation gait came while the
+      task was in error).
 - [ ] Abnormal report: the 2 Hz report lists every active fault (a fault is kept while listed with
       `Type` 1).
 - [ ] The soft emergency stop `-2` and what the robot does after it (stand again with `stand_up`).

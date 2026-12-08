@@ -188,6 +188,9 @@ bool Client::connect_once(std::string & error)
   outgoing_.clear();
   connected_ = true;
   description_ = stream_->describe();
+  // Nothing from an earlier connection counts as received (a take needs fresh reports).
+  state_.have_basic = false;
+  state_.have_motion = false;
   return true;
 }
 

@@ -6,7 +6,11 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,7 +38,9 @@
 #include "drdds/msg/nav_cmd.hpp"
 #endif
 
+#include "deep_protocol/charge.hpp"
 #include "deep_protocol/client.hpp"
+#include "deep_protocol/control.hpp"
 #include "deep_protocol/messages.hpp"
 #include "deep_protocol/model.hpp"
 #include "deep_protocol/motion.hpp"
@@ -54,7 +60,6 @@ namespace
 
 constexpr double kMotionStale = 0.5;   // s: no motion report this long, no odometry
 constexpr double kImuStale = 0.5;      // s: an older /IMU sample gives no heading
-constexpr double kStoppedSpeed = 0.05;  // m/s, rad/s: "stopped" for a gait switch
 
 double steady_now()
 {
@@ -92,6 +97,13 @@ geometry_msgs::msg::Quaternion quaternion_rpy(double roll, double pitch, double 
   q.y = cr * sp * cy + sr * cp * sy;
   q.z = cr * cp * sy - sr * sp * cy;
   return q;
+}
+
+std::string seconds_text(double value)
+{
+  char text[32];
+  std::snprintf(text, sizeof(text), "%.1f s", value);
+  return text;
 }
 
 double finite_mean(const std::vector<double> & values)
@@ -172,11 +184,15 @@ public:
     client_->start();
 
     RCLCPP_INFO(
-      get_logger(), "%s: %s %s:%d, cmd_vel -> %s, limits %.2f m/s, %.2f m/s, %.2f rad/s",
+      get_logger(), "%s: %s %s:%d, cmd_vel -> %s, limits %.2f m/s, %.2f m/s, %.2f rad/s%s, "
+      "hands off during the vendor's charge task and %.1f s after",
       model_->name.c_str(), client_config_.transport.tls ? "TLS" : "TCP",
       client_config_.transport.host.c_str(), client_config_.transport.port,
       via_topic_ ? nav_cmd_topic_.c_str() : "protocol velocity command",
-      limits_.max_vx, limits_.max_vy, limits_.max_wz);
+      limits_.max_vx, limits_.max_vy, limits_.max_wz,
+      take_on_cmd_vel_ ? ", a drive command takes control while the robot stands" : "",
+      charge_settle_);
+    take_thread_ = std::thread([this] {take_loop();});  // last: nothing after it throws
   }
 
   ~DeepDriverNode() override
@@ -191,15 +207,25 @@ public:
       return;
     }
     {
+      std::lock_guard<std::mutex> lock(take_mutex_);  // the take thread sees shut_down_
+    }
+    take_cv_.notify_all();
+    {
       std::lock_guard<std::mutex> lock(gate_mutex_);
       gate_.reset();
     }
-    if (client_ && client_->linked()) {
+    const auto hands_off_reason = hands_off();
+    if (client_ && client_->linked() && hands_off_reason.empty()) {
       send_velocity(dp::Velocity{});
       RCLCPP_INFO(get_logger(), "shutdown: zero velocity sent");
+    } else if (client_ && client_->linked()) {
+      RCLCPP_INFO(get_logger(), "shutdown: nothing sent (%s)", hands_off_reason.c_str());
     }
     if (client_) {
-      client_->stop();
+      client_->stop();  // also ends a call the take thread waits on
+    }
+    if (take_thread_.joinable()) {
+      take_thread_.join();
     }
   }
 
@@ -274,6 +300,11 @@ private:
     limits_.max_vx = declare_parameter<double>("max_vx", model_->max_vx);
     limits_.max_vy = declare_parameter<double>("max_vy", model_->max_vy);
     limits_.max_wz = declare_parameter<double>("max_wz", model_->max_wz);
+    take_on_cmd_vel_ = declare_parameter<bool>("take_control_on_cmd_vel", true);
+    take_retry_ = std::max(0.0, declare_parameter<double>("take_control_retry_sec", 2.0));
+    charge_settle_ = std::max(
+      0.0, declare_parameter<double>("charge_settle_sec", dp::kChargeSettle));
+    charge_ = dp::ChargeGuard(charge_settle_);
 
     odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
     base_frame_ = declare_parameter<std::string>("base_frame", "base_link");
@@ -338,12 +369,29 @@ private:
         publish_protocol_imu(state);
       }
     } else if (report == dp::Report::kBasic) {
+      const double now = steady_now();
+      {
+        std::lock_guard<std::mutex> lock(motion_mutex_);
+        basic_stamp_ = now;
+      }
+      {
+        std::lock_guard<std::mutex> lock(charge_mutex_);
+        charge_.report(state.charge, now);
+      }
       const auto charge = dp::charge_state_text(state.charge);
       if (!charge.empty() && charge != last_charge_state_) {
         last_charge_state_ = charge;
         std_msgs::msg::String msg;
         msg.data = charge;
         charge_pub_->publish(msg);
+      }
+      if (state.charge != last_charge_) {
+        if (last_charge_ >= 0 || state.charge > 0) {
+          RCLCPP_INFO(
+            get_logger(), "charge: %s (Charge %d)", dp::charge_task_text(state.charge).c_str(),
+            state.charge);
+        }
+        last_charge_ = state.charge;
       }
       if (!model_checked_ && !state.model.empty()) {
         model_checked_ = true;
@@ -396,6 +444,13 @@ private:
 
   // ---- ROS inputs ----
 
+  // Why the driver keeps its hands off the robot now (the vendor's charge task); "" when not.
+  std::string hands_off()
+  {
+    std::lock_guard<std::mutex> lock(charge_mutex_);
+    return charge_.reason(steady_now());
+  }
+
   bool control_held(const dp::RobotState & state) const
   {
     return client_->linked() && state.usage_mode == dp::usage_mode::kNavigation;
@@ -403,14 +458,20 @@ private:
 
   void on_cmd_vel(const geometry_msgs::msg::Twist::SharedPtr msg)
   {
-    if (!control_held(client_->state())) {
-      RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 5000,
-        "cmd_vel ignored: control not held (no link, or not in navigation mode: stand_up "
-        "or control_right)");
+    const auto v = dp::clamp({msg->linear.x, msg->linear.y, msg->angular.z}, limits_);
+    const auto why = hands_off();
+    if (!why.empty()) {
+      // The vendor's charge task drives: nothing is forwarded, no take (zeros neither).
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000, "cmd_vel ignored: %s", why.c_str());
       return;
     }
-    const auto v = dp::clamp({msg->linear.x, msg->linear.y, msg->angular.z}, limits_);
+    if (taking_) {
+      return;  // a take runs: dropped until control is held
+    }
+    if (!control_held(client_->state()) || take_unfinished_) {
+      request_take(v);  // dropped; a drive command may take control
+      return;
+    }
     std::lock_guard<std::mutex> lock(gate_mutex_);
     gate_.command(v, steady_now());
   }
@@ -454,17 +515,49 @@ private:
   void on_control_tick()
   {
     const auto state = client_->state();
-    std::optional<dp::Velocity> out;
+    dp::ChargeTask task = dp::ChargeTask::kNone;
+    std::string why;
     {
+      // Sends under the gate lock: a dock call's hold (taken under it too) comes before this
+      // command leaves or after, never between the check and the send.
       std::lock_guard<std::mutex> lock(gate_mutex_);
-      if (!control_held(state)) {
-        gate_.reset();  // no link or no control: nothing is sent, a stale command is dropped
-        return;
+      {
+        std::lock_guard<std::mutex> charge_lock(charge_mutex_);
+        const double now = steady_now();
+        task = charge_.task(now);
+        why = charge_.reason(now);
       }
-      out = gate_.output(steady_now());
+      // state.charge too: a basic status that shows a task may be in the state before the guard
+      // has it (on_report comes after the state update).
+      if (!why.empty() || state.charge > 0 || !control_held(state) || take_unfinished_) {
+        // The vendor's charge task, no link or no control: nothing is sent (no zero either),
+        // a stale command is dropped.
+        gate_.reset();
+      } else if (const auto out = gate_.output(steady_now())) {
+        send_velocity(*out);
+      }
     }
-    if (out) {
-      send_velocity(*out);
+    log_charge_task(task, why);
+  }
+
+  // Once per change: hands off for the vendor's charge task, or hands on again.
+  void log_charge_task(dp::ChargeTask task, const std::string & why)
+  {
+    if (task == logged_task_) {
+      return;
+    }
+    const bool was_off = logged_task_ != dp::ChargeTask::kNone;
+    logged_task_ = task;
+    if (task == dp::ChargeTask::kNone) {
+      RCLCPP_INFO(
+        get_logger(), "the vendor's charge task is over: cmd_vel, taking control and the stand, "
+        "sit, gait and usage mode calls are back");
+    } else if (!was_off) {
+      RCLCPP_INFO(
+        get_logger(), "hands off: %s; cmd_vel dropped (no zero), no take of control, stand, "
+        "sit, gait and usage mode calls refused; emergency_stop and undock pass", why.c_str());
+    } else {
+      RCLCPP_INFO(get_logger(), "hands off: %s", why.c_str());
     }
   }
 
@@ -574,7 +667,12 @@ private:
   {
     using diagnostic_msgs::msg::DiagnosticStatus;
     const bool linked = client_->linked();
-    const bool control = control_held(state);
+    const bool taking = taking_;
+    const bool unfinished = take_unfinished_;
+    const auto why = hands_off();
+    // cmd_vel is dropped during the vendor's charge task, during a take, and after one that did
+    // not finish.
+    const bool control = control_held(state) && why.empty() && !taking && !unfinished;
     std::string faults = linked ? dp::faults_text(state.faults) : "";
     if (linked && state.hard_estop == 1) {
       faults = "hardware emergency stop pressed" + std::string(faults.empty() ? "" : ", ") +
@@ -590,12 +688,27 @@ private:
       const auto reason = link_reason();
       status.message = "no link to the robot" + (reason.empty() ? "" : ": " + reason);
     } else if (!faults.empty()) {
-      status.level = DiagnosticStatus::ERROR;
-      status.message = "fault: " + faults;
+      status.level = DiagnosticStatus::ERROR;  // the hands-off reason follows the faults
+      status.message = dp::fault_status_text(faults, why);
+    } else if (!why.empty()) {
+      status.level = DiagnosticStatus::WARN;
+      status.message = "control not held: " + why;
+    } else if (taking) {
+      status.level = DiagnosticStatus::WARN;
+      status.message = "taking control: a drive command while the robot stands";
     } else if (!control) {
       status.level = DiagnosticStatus::WARN;
-      status.message = "control not held: usage mode " + dp::usage_mode_text(state.usage_mode) +
-        " (stand_up or control_right sets navigation)";
+      status.message = "control not held: " + (unfinished && control_held(state) ?
+        std::string("taking control did not finish (usage mode navigation set)") :
+        "usage mode " + dp::usage_mode_text(state.usage_mode));
+      if (!take_on_cmd_vel_) {
+        status.message += " (stand_up or control_right sets navigation)";
+      } else if (estopped()) {
+        status.message += " (after emergency_stop: stand_up or control_right)";
+      } else {
+        status.message +=
+          "; the next drive command takes it while the robot stands (or stand_up / control_right)";
+      }
     } else {
       status.level = DiagnosticStatus::OK;
       status.message = "ok";
@@ -643,6 +756,18 @@ private:
     return false;
   }
 
+  // Stand, sit, gait and usage mode calls: refused while the vendor's charge task runs.
+  bool require_hands_on(Trigger::Response & res)
+  {
+    const auto why = hands_off();
+    if (why.empty()) {
+      return true;
+    }
+    res.success = false;
+    res.message = why;
+    return false;
+  }
+
   bool step(Trigger::Response & res, const std::string & what, const dp::Request & request)
   {
     const auto r = client_->call(request, request_timeout_);
@@ -665,12 +790,17 @@ private:
 
   void on_stand_up(const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> res)
   {
+    const uint64_t estop_epoch = estop_epoch_.load();  // an emergency_stop during it still counts
     std::unique_lock<std::mutex> busy(sequence_mutex_, std::try_to_lock);
     if (!busy.owns_lock()) {
       res->success = false;
       res->message = "busy: another stand, sit or gait call runs";
       return;
     }
+    if (!require_hands_on(*res)) {
+      return;
+    }
+    const ReportFence fence(*this);  // ends before the sequence lock is released
     if (!require_link(*res) ||
       !step(*res, "usage mode navigation", dp::set_usage_mode(dp::usage_mode::kNavigation)))
     {
@@ -701,6 +831,7 @@ private:
     if (!step(*res, "flat navigation gait", dp::set_gait(dp::gait::kFlatNavigation))) {
       return;
     }
+    control_given(estop_epoch);
     res->success = true;
     res->message = std::string(was_standing ? "already standing (" : "standing (") +
       dp::motion_state_text(state) + "), navigation mode, flat navigation gait";
@@ -714,6 +845,10 @@ private:
       res->message = "busy: another stand, sit or gait call runs";
       return;
     }
+    if (!require_hands_on(*res)) {
+      return;
+    }
+    const ReportFence fence(*this);  // ends before the sequence lock is released
     if (!require_link(*res)) {
       return;
     }
@@ -729,6 +864,8 @@ private:
   {
     // Always accepted: no control or sequence needed. Without a link only the hardware
     // emergency stop can stop the robot.
+    ++estop_epoch_;  // a take stops before its next step; none starts till stand_up, control_right
+    const ReportFence fence(*this);
     {
       std::lock_guard<std::mutex> lock(gate_mutex_);
       gate_.reset();
@@ -750,36 +887,101 @@ private:
   void on_control_right(
     const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> res)
   {
+    const uint64_t estop_epoch = estop_epoch_.load();  // an emergency_stop during it still counts
+    if (!require_hands_on(*res)) {
+      return;
+    }
+    const ReportFence fence(*this);
     if (!require_link(*res)) {
       return;
     }
     if (step(*res, "usage mode navigation", dp::set_usage_mode(dp::usage_mode::kNavigation))) {
+      control_given(estop_epoch);
       res->success = true;
       res->message = "no arbitration (the protocol has no control right); usage mode set to "
         "navigation";
     }
   }
 
+  // The vendor's auto-charge: Charge 1 only while the robot reports no task (its precondition:
+  // Charge 1 was refused, "Not allowed operation", while a task ran or was in error, and
+  // accepted in the regular and in the Navigation usage mode alike). Before it one zero stops
+  // Dharma's motion; from then on the driver keeps its hands off (ChargeGuard): it sends no
+  // usage mode, gait, posture or velocity until the task is over, and never Charge 2.
   void on_dock(const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> res)
   {
+    // No stand, sit, gait call or take of control in between (they hold the same lock).
+    std::unique_lock<std::mutex> busy(sequence_mutex_, std::try_to_lock);
+    if (!busy.owns_lock()) {
+      res->success = false;
+      res->message = "busy: a stand, sit or gait call or a take of control runs";
+      return;
+    }
+    const ReportFence fence(*this);  // ends before the sequence lock is released
     if (!require_link(*res)) {
       return;
     }
-    stop_motion();
-    if (step(*res, "start autonomous charging", dp::autonomous_charge(dp::charge::kStart))) {
-      res->success = true;
-      res->message = "autonomous charging started: see charge_state";
+    const auto why = hands_off();
+    if (!why.empty()) {
+      const auto faults = dp::faults_text(dp::charge_faults(client_->state().faults));
+      res->success = false;
+      res->message = "not sent: " + why + (faults.empty() ? "" : " (" + faults + ")");
+      RCLCPP_WARN(get_logger(), "dock %s", res->message.c_str());
+      return;
     }
+    {
+      // Hands off before anything leaves: a control tick sends before this or not at all.
+      std::lock_guard<std::mutex> lock(gate_mutex_);
+      {
+        std::lock_guard<std::mutex> charge_lock(charge_mutex_);
+        charge_.dock_sent(steady_now());
+      }
+      gate_.reset();
+    }
+    send_velocity(dp::Velocity{});  // Dharma's motion stops before the vendor's task starts
+    const auto r = client_->call(dp::autonomous_charge(dp::charge::kStart), request_timeout_);
+    {
+      std::lock_guard<std::mutex> lock(charge_mutex_);
+      charge_.dock_answered(!r.ok && r.error_code >= 0, steady_now());
+    }
+    const auto settle = seconds_text(charge_settle_);
+    if (r.ok) {
+      res->success = true;
+      res->message = "autonomous charging started: hands off until the robot has left the dock "
+        "again (charge_state idle) and " + settle + " after";
+      RCLCPP_INFO(get_logger(), "dock: %s", res->message.c_str());
+      return;
+    }
+    res->success = false;
+    res->message = "start autonomous charging failed: " + r.message;
+    if (r.error_code < 0) {
+      res->message += " (the robot may have started: hands off until it reports its task, or "
+        "until undock)";
+    } else {
+      const auto state = client_->state();
+      res->message += " (charge_state " + dp::charge_task_text(state.charge) + ")";
+    }
+    RCLCPP_WARN(get_logger(), "%s", res->message.c_str());
   }
 
+  // Always accepted, like emergency_stop: Charge 0 ends the vendor's task (a cancel on the way
+  // to the dock, leaving the dock when on it). Hands off until the robot reports idle, and
+  // settle_sec after.
   void on_undock(const std::shared_ptr<Trigger::Request>, std::shared_ptr<Trigger::Response> res)
   {
+    const ReportFence fence(*this);
     if (!require_link(*res)) {
       return;
     }
     if (step(*res, "stop autonomous charging", dp::autonomous_charge(dp::charge::kStop))) {
+      {
+        std::lock_guard<std::mutex> lock(charge_mutex_);
+        charge_.undock_accepted(steady_now());
+      }
       res->success = true;
-      res->message = "autonomous charging stopped: see charge_state";
+      res->message = "autonomous charging stopped: the robot ends its task by itself; hands "
+        "off until charge_state is idle and " + seconds_text(charge_settle_) + " after";
+      RCLCPP_INFO(get_logger(), "undock: %s", res->message.c_str());
     }
   }
 
@@ -791,7 +993,7 @@ private:
       res.message = "busy: another stand, sit or gait call runs";
       return;
     }
-    if (!require_link(res)) {
+    if (!require_hands_on(res) || !require_link(res)) {
       return;
     }
     const auto state = client_->state();
@@ -807,8 +1009,8 @@ private:
     }
     {
       std::lock_guard<std::mutex> lock(motion_mutex_);
-      moving = moving || std::abs(motion_.vx) > kStoppedSpeed ||
-        std::abs(motion_.vy) > kStoppedSpeed || std::abs(motion_.wz) > kStoppedSpeed;
+      moving = moving || std::abs(motion_.vx) > dp::kStoppedSpeed ||
+        std::abs(motion_.vy) > dp::kStoppedSpeed || std::abs(motion_.wz) > dp::kStoppedSpeed;
     }
     if (moving) {
       res.success = false;
@@ -832,12 +1034,233 @@ private:
     switch_gait(*res, dp::gait::kStairNavigation);
   }
 
+  // ---- taking control on a drive command (take thread) ----
+
+  struct TakeRequest
+  {
+    dp::Velocity command;
+    uint64_t estop_epoch{0};  // estop_epoch_ when the command came
+  };
+
+  // An emergency_stop since the last stand_up or control_right: no take.
+  bool estopped() const
+  {
+    return estop_epoch_.load() != estop_cleared_.load();
+  }
+
+  // stand_up or control_right succeeded: the emergency stops before it was called
+  // (`estop_epoch`) no longer forbid a take, and an unfinished take no longer drops cmd_vel.
+  void control_given(uint64_t estop_epoch)
+  {
+    estop_cleared_ = estop_epoch;
+    take_unfinished_ = false;
+  }
+
+  // A stand_up, sit_down, emergency_stop, control_right, dock or undock call, answered or not:
+  // no take while it runs, nor until the robot's next basic status and motion report after it
+  // (the state from before may not show the call yet). Some take no sequence lock.
+  class ReportFence
+  {
+public:
+    explicit ReportFence(DeepDriverNode & node)
+    : node_(node)
+    {
+      ++node_.fenced_calls_;
+    }
+
+    ~ReportFence()
+    {
+      node_.report_fence_ = steady_now();  // before the count: a take that sees 0 sees this
+      --node_.fenced_calls_;
+    }
+
+    ReportFence(const ReportFence &) = delete;
+    ReportFence & operator=(const ReportFence &) = delete;
+
+private:
+    DeepDriverNode & node_;
+  };
+
+  // Read before the robot's state: the reports it counts are in a state read after it.
+  dp::TakeControlContext take_context(bool busy)
+  {
+    dp::TakeControlContext context;
+    context.enabled = take_on_cmd_vel_;
+    context.linked = client_->linked();
+    context.hands_off = hands_off();
+    context.busy = busy;
+    context.estopped = estopped();
+    context.unfinished = take_unfinished_;
+    const double now = steady_now();
+    const bool fenced = fenced_calls_.load() > 0;  // before the fence (~ReportFence)
+    {
+      std::lock_guard<std::mutex> lock(motion_mutex_);
+      const double fence = report_fence_.load();
+      context.reports_pending = fenced || !(basic_stamp_ > fence && motion_stamp_ > fence);
+      context.motion_age = now - motion_stamp_;
+    }
+    context.since_failure = now - take_failed_at_.load();
+    context.retry_period = take_retry_;
+    return context;
+  }
+
+  // cmd_vel without control (the command is dropped): one that may take control wakes the take
+  // thread, which waits for the robot's answers off the cmd_vel callback. A running stand, sit
+  // or gait call: the take thread finds it (try_lock), so busy is false here.
+  void request_take(const dp::Velocity & command)
+  {
+    const uint64_t estop_epoch = estop_epoch_.load();
+    const auto context = take_context(false);
+    const auto plan = dp::plan_take_control(client_->state(), *model_, command, context);
+    if (!plan.take) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000, "cmd_vel ignored: %s", plan.reason.c_str());
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(take_mutex_);
+      take_request_ = TakeRequest{command, estop_epoch};
+      taking_ = true;
+    }
+    take_cv_.notify_one();
+  }
+
+  void take_loop()
+  {
+    std::unique_lock<std::mutex> lock(take_mutex_);
+    while (true) {
+      take_cv_.wait(lock, [this] {return shut_down_ || take_request_.has_value();});
+      if (shut_down_) {
+        return;
+      }
+      const TakeRequest request = *take_request_;
+      take_request_.reset();
+      lock.unlock();
+      take_control(request);
+      lock.lock();
+      taking_ = false;
+    }
+  }
+
+  // Shutdown, an emergency_stop since the command, or the vendor's charge task: the take sends
+  // nothing more.
+  bool take_stopped(const TakeRequest & request, const std::string & done)
+  {
+    if (shut_down_) {
+      return true;
+    }
+    if (estop_epoch_.load() != request.estop_epoch) {
+      RCLCPP_WARN(
+        get_logger(), "taking control stopped by emergency_stop (%s): cmd_vel dropped until "
+        "stand_up or control_right", done.c_str());
+      return true;
+    }
+    const auto why = hands_off();
+    if (!why.empty()) {
+      RCLCPP_WARN(get_logger(), "taking control stopped (%s): %s", done.c_str(), why.c_str());
+      return true;
+    }
+    return false;
+  }
+
+  void take_failed(const std::string & why)
+  {
+    take_failed_at_ = steady_now();
+    if (!shut_down_) {
+      RCLCPP_WARN(
+        get_logger(), "taking control failed: %s; cmd_vel dropped, a drive command tries again "
+        "in %.1f s (or stand_up / control_right)", why.c_str(), take_retry_);
+    }
+  }
+
+  // Usage mode navigation, the robot's state again, a navigation gait when the robot has none,
+  // then the robot's report of the Navigation usage mode. Holds the sequence lock: stand, sit
+  // and gait calls are busy. From the usage mode request on, cmd_vel stays dropped until the
+  // take finishes (take_unfinished_): after a failure or a stop too, where only a later take,
+  // stand_up or control_right gives control.
+  void take_control(const TakeRequest & request)
+  {
+    std::unique_lock<std::mutex> busy(sequence_mutex_, std::try_to_lock);
+    const auto context = take_context(!busy.owns_lock());
+    const auto before = client_->state();
+    if (control_held(before) && !context.unfinished) {
+      return;  // held meanwhile: stand_up, control_right
+    }
+    // Decided again: the state may have changed since the command.
+    const auto plan = dp::plan_take_control(before, *model_, request.command, context);
+    if (!plan.take) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 5000, "cmd_vel ignored: %s", plan.reason.c_str());
+      return;
+    }
+    if (take_stopped(request, "nothing sent")) {
+      return;
+    }
+    take_unfinished_ = true;
+    auto r = client_->call(dp::set_usage_mode(dp::usage_mode::kNavigation), request_timeout_);
+    if (!r.ok) {
+      take_failed(
+        "usage mode navigation: " + r.message +
+        (r.error_code < 0 ? " (the robot may still switch)" : ""));
+      return;
+    }
+    if (take_stopped(request, "usage mode navigation set")) {
+      return;
+    }
+    // The robot's state again, after the answer (a sit, a stop or another controller since the
+    // plan); gaits switch only when the robot stands still.
+    const auto current = client_->state();
+    const auto blocker = client_->linked() ?
+      dp::take_control_blocker(current, *model_) : std::string("no link to the robot");
+    if (!blocker.empty()) {
+      take_failed(blocker + " (usage mode navigation set)");
+      return;
+    }
+    std::string gait = dp::gait_text(current.gait) + " gait kept";
+    if (const auto target = dp::navigation_gait_for(current.gait)) {
+      r = client_->call(dp::set_gait(*target), request_timeout_);
+      if (!r.ok) {
+        take_failed(
+          dp::gait_text(*target) + " gait: " + r.message + " (usage mode navigation set)");
+        return;
+      }
+      gait = "gait " + dp::gait_text(current.gait) + " -> " + dp::gait_text(*target);
+    }
+    // Taken once the robot reports the Navigation usage mode: cmd_vel stays dropped till then.
+    const std::string done = "usage mode navigation set, " + gait;
+    const double deadline = steady_now() + request_timeout_;
+    while (!control_held(client_->state())) {
+      if (take_stopped(request, done)) {
+        return;
+      }
+      if (!client_->linked() || steady_now() > deadline) {
+        take_failed(
+          client_->linked() ? "the robot still reports usage mode " +
+          dp::usage_mode_text(client_->state().usage_mode) : "no link to the robot");
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (take_stopped(request, done)) {
+      return;
+    }
+    take_unfinished_ = false;
+    RCLCPP_INFO(
+      get_logger(), "control taken on a drive command, the robot standing (%s) in the %s usage "
+      "mode%s: usage mode navigation, %s", dp::motion_state_text(before.motion_state).c_str(),
+      dp::usage_mode_text(before.usage_mode).c_str(),
+      context.unfinished ? " (a take had not finished)" : "", gait.c_str());
+  }
+
   // Parameters.
   const dp::ModelInfo * model_{nullptr};
   dp::ClientConfig client_config_;
   dp::VelocityLimits limits_;
   double request_timeout_{3.0};
   double stand_timeout_{15.0};
+  bool take_on_cmd_vel_{true};
+  double take_retry_{2.0};
+  double charge_settle_{dp::kChargeSettle};
   double control_frequency_{20.0};
   double odom_rate_{50.0};
   bool via_topic_{false};
@@ -856,16 +1279,41 @@ private:
   dp::Velocity motion_;
   double motion_yaw_{0.0};
   double motion_stamp_{0.0};
+  double basic_stamp_{0.0};  // the last basic status (steady s)
   std::optional<double> imu_yaw_;
   double imu_stamp_{0.0};
   dp::OdomIntegrator odom_;
   double last_odom_{0.0};
   std::string last_charge_state_;
+  int last_charge_{-1};  // the last Charge logged (I/O thread)
+  // The vendor's charge task: hands off while it runs (charge_mutex_ guards charge_; taken after
+  // gate_mutex_ where both are held).
+  std::mutex charge_mutex_;
+  dp::ChargeGuard charge_;
+  dp::ChargeTask logged_task_{dp::ChargeTask::kNone};  // control tick only
   std::atomic<bool> model_checked_{false};
   std::atomic<bool> ever_linked_{false};
   std::atomic<bool> shut_down_{false};
   mutable std::mutex reason_mutex_;
   std::string link_reason_;
+
+  // Taking control on a drive command: one take at a time, on take_thread_.
+  std::mutex take_mutex_;  // guards take_request_
+  std::condition_variable take_cv_;
+  std::optional<TakeRequest> take_request_;
+  std::atomic<bool> taking_{false};       // from the command to the end of its take
+  // From a take's usage mode request until it finishes; also after it failed or stopped: cmd_vel
+  // stays dropped till a take finishes or stand_up / control_right succeeds.
+  std::atomic<bool> take_unfinished_{false};
+  std::atomic<uint64_t> estop_epoch_{0};    // emergency_stop calls: a take stops at a change
+  std::atomic<uint64_t> estop_cleared_{0};  // estop_epoch_ cleared by stand_up, control_right
+  // Service calls that change the robot's state, running, and when the last one ended (steady
+  // s): a take needs reports after it (ReportFence).
+  std::atomic<int> fenced_calls_{0};
+  std::atomic<double> report_fence_{-std::numeric_limits<double>::infinity()};
+  // The last failed take (steady s): none for take_control_retry_sec after.
+  std::atomic<double> take_failed_at_{-std::numeric_limits<double>::infinity()};
+  std::thread take_thread_;
 
   // ROS.
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
