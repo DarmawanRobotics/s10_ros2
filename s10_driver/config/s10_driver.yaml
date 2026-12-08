@@ -1,0 +1,35 @@
+# s10_driver_node: the DEEP Robotics Lynx S10 over its TCP/TLS JSON protocol.
+# Keyed /** so the file reaches the node in any namespace.
+/**:
+  ros__parameters:
+    model: s10                  # s10 | m20s: the protocol differences (model table)
+    robot_ip: 10.21.33.103      # the motion host (AOS), robotserver
+    port: 30003                 # TLS (TCP); the same port without encryption
+    transport: tls              # tls | tcp (tcp only once DEEP support turned encryption off)
+    tls_verify: false           # the robot's certificate is self-signed; true: check it
+    tls_ca_file: ""             # with tls_verify: PEM of the CA or of the robot's certificate
+    heartbeat_rate: 2.0         # Hz, at least 1 (the robot stops reporting after 2 s)
+    link_timeout: 1.0           # s without a status report: link lost, reconnect
+    reconnect_period: 1.0       # s between connection attempts
+    connect_timeout: 2.0        # s
+    request_timeout: 3.0        # s to wait for the robot's answer to a command
+    stand_timeout: 15.0         # s for stand_up to see the robot standing
+
+    velocity_via: protocol      # protocol: velocity command 0x00110002 | topic: /NAV_CMD (WITH_DRDDS)
+    nav_cmd_topic: /NAV_CMD
+    control_frequency: 20.0     # Hz, velocity commands (topic: always 10 Hz)
+    cmd_timeout: 0.5            # s without cmd_vel: zero
+    zero_hold: 1.0              # s of zeros after cmd_timeout, then nothing is sent
+    max_vx: 1.67                # m/s, the clamp (the guide's velocity command range)
+    max_vy: 0.4                 # m/s
+    max_wz: 1.0                 # rad/s
+
+    odom_frame: odom
+    base_frame: base_link
+    publish_tf: false           # the estimator (or Dharma localization) owns odom -> base
+    odom_rate: 50.0             # Hz
+    odom_yaw_source: imu        # imu: heading from the IMU orientation | integrate: from wz
+
+    imu_source: topic           # topic: republish imu_input_topic | protocol: 10 Hz from the motion report | none
+    imu_input_topic: /IMU       # the robot's IMU, 200 Hz
+    imu_frame: imu_link
