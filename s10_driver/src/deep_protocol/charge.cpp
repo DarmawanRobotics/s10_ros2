@@ -147,4 +147,9 @@ std::vector<Fault> charge_faults(const std::vector<Fault> & faults)
   return out;
 }
 
+std::string fault_status_text(const std::string & faults, const std::string & hands_off)
+{
+  return "fault: " + faults + (hands_off.empty() ? "" : "; control not held: " + hands_off);
+}
+
 }  // namespace deep_protocol

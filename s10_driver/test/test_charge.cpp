@@ -205,3 +205,17 @@ TEST(ChargeTexts, TasksAndFaults)
     "0x940A charge_departure_timeout (ERROR), 0x9411 charge_motion_state_error (ERROR)");
   EXPECT_TRUE(dp::charge_faults({}).empty());
 }
+
+TEST(ChargeTexts, AFaultDoesNotHideTheHandsOff)
+{
+  // Seen on the robot while charging: a listed WARN fault made diagnostics ERROR "fault: ...",
+  // which came before WARN "control not held: <why>", so the reason never showed.
+  dp::ChargeGuard guard;
+  guard.report(2, 0.0);
+  const std::string faults = dp::faults_text({{0x8306, "fs_usage_high", 3}});
+  EXPECT_EQ(
+    dp::fault_status_text(faults, guard.reason(0.0)),
+    "fault: 0x8306 fs_usage_high (WARN); control not held: the vendor's auto-charge runs "
+    "(charging): hands off until it ends; undock leaves the dock");
+  EXPECT_EQ(dp::fault_status_text(faults, ""), "fault: 0x8306 fs_usage_high (WARN)");
+}

@@ -79,6 +79,11 @@ std::string charge_task_text(int charge);
 // motion change while charging, ...).
 std::vector<Fault> charge_faults(const std::vector<Fault> & faults);
 
+// The diagnostics message while the robot lists faults (level ERROR): "fault: <faults>", then
+// "; control not held: <hands_off>" while the driver keeps its hands off, so a listed fault never
+// hides the vendor's charge task.
+std::string fault_status_text(const std::string & faults, const std::string & hands_off);
+
 }  // namespace deep_protocol
 
 #endif  // DEEP_PROTOCOL__CHARGE_HPP_

@@ -688,8 +688,8 @@ private:
       const auto reason = link_reason();
       status.message = "no link to the robot" + (reason.empty() ? "" : ": " + reason);
     } else if (!faults.empty()) {
-      status.level = DiagnosticStatus::ERROR;
-      status.message = "fault: " + faults;
+      status.level = DiagnosticStatus::ERROR;  // the hands-off reason follows the faults
+      status.message = dp::fault_status_text(faults, why);
     } else if (!why.empty()) {
       status.level = DiagnosticStatus::WARN;
       status.message = "control not held: " + why;

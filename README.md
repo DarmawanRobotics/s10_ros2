@@ -160,7 +160,7 @@ ros2 service call /s10/sit_down std_srvs/srv/Trigger
 | `imu` | `sensor_msgs/Imu` | `/IMU` (200 Hz) republished in `imu_link` |
 | `battery` | `sensor_msgs/BatteryState` | 1 Hz; voltage, percentage, temperature; CHARGING while charging; `present` false without the link |
 | `joint_states` | `sensor_msgs/JointState` | 10 Hz, the 16 joint angles, names as in the URDF |
-| `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz, status `s10/driver`: `connected`, `control`, `mode`, `faults`, `model`, `firmware` (and `transport`, `velocity_via`, `charge`, `messages_received`); WARN `control not held: <why>` during the vendor's charge task |
+| `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz, status `s10/driver`: `connected`, `control`, `mode`, `faults`, `model`, `firmware` (and `transport`, `velocity_via`, `charge`, `messages_received`); WARN `control not held: <why>` during the vendor's charge task (ERROR `fault: <faults>; control not held: <why>` while the robot lists a fault) |
 | `charge_state` | `std_msgs/String` | latched; `idle`, `docking`, `charging` (by cable too), `undocking`, `error` (also on the dock without current) |
 | `stand_up` (srv) | `std_srvs/Trigger` | Navigation usage mode, stand (RL control follows by itself; skipped when already standing, where the robot does not answer it), flat navigation gait |
 | `sit_down` (srv) | | zero, then sit |
@@ -219,7 +219,8 @@ cable), and for `charge_settle_sec` (5 s) after the robot reports idle again:
 - `stand_up`, `sit_down`, `control_right`, `flat_gait`, `stairs_gait` and `dock` refuse, with
   the reason;
 - `emergency_stop` (people first: it breaks the task, `Charge` 4) and `undock` always pass;
-- `diagnostics` is WARN, `control not held: <why>`; the log says when it starts and ends.
+- `diagnostics` is WARN, `control not held: <why>` (ERROR while the robot lists a fault:
+  `fault: <faults>; control not held: <why>`); the log says when it starts and ends.
 
 `dock` sends `Charge` 1 only while the robot reports idle (`Charge` 0): the robot refused it,
 `Not allowed operation`, while its task ran or was in error, and accepted it in the regular and
