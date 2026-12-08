@@ -1,7 +1,7 @@
 // Shared with the other DEEP Robotics driver repository (s10_ros2 / m20s_ros2): change both.
 //
-// Taking control on a drive command: every rule of plan_take_control, the state check before
-// the gait switch and the gait a take sets.
+// Taking control on a drive command: every rule of plan_take_control, the state check after
+// the usage mode step and the gait a take sets.
 #include <gtest/gtest.h>
 
 #include <limits>
@@ -209,14 +209,12 @@ TEST_F(TakeControl, NotDuringAnotherSequence)
   expect_refused(plan(standing_regular(), kForward, c), "busy: a stand, sit or gait call runs");
 }
 
-TEST_F(TakeControl, OneTryPerRetryPeriodAfterAFailureOrAnEmergencyStop)
+TEST_F(TakeControl, OneTryPerRetryPeriodAfterAFailure)
 {
   auto c = ready();
   c.retry_period = 2.0;
   c.since_failure = 0.5;
-  expect_refused(
-    plan(standing_regular(), kForward, c),
-    "next take in 1.5 s (a take failed or emergency_stop was called)");
+  expect_refused(plan(standing_regular(), kForward, c), "next take in 1.5 s (a take failed)");
   c.since_failure = 1.99;
   EXPECT_FALSE(plan(standing_regular(), kForward, c).take);
   c.since_failure = 2.0;
@@ -228,6 +226,77 @@ TEST_F(TakeControl, OneTryPerRetryPeriodAfterAFailureOrAnEmergencyStop)
   EXPECT_TRUE(plan(standing_regular(), kForward, c).take);
 }
 
+TEST_F(TakeControl, NoneAfterAnEmergencyStopUntilStandUpOrControlRight)
+{
+  // However long ago, and before the robot reports the soft emergency stop (still RL control).
+  auto c = ready();
+  c.estopped = true;
+  const std::string estop = "emergency_stop was called: stand_up or control_right first";
+  expect_refused(plan(standing_regular(), kForward, c), estop);
+  c.retry_period = 0.0;
+  expect_refused(plan(standing_regular(), kForward, c), estop);
+  auto s = standing_regular();
+  s.motion_state = -2;
+  expect_refused(plan(s, kForward, c), estop);
+  c.estopped = false;  // stand_up or control_right since
+  EXPECT_TRUE(plan(standing_regular(), kForward, c).take);
+}
+
+TEST_F(TakeControl, WaitsForTheReportsAfterAServiceCall)
+{
+  // The state still shows the robot standing at rest: it is from before the call.
+  auto c = ready();
+  c.reports_pending = true;
+  expect_refused(
+    plan(standing_regular(), kForward, c),
+    "waiting for the robot's report after a service call");
+  c.reports_pending = false;
+  auto s = standing_regular();
+  s.motion_state = 4;  // the report after the sit
+  expect_refused(plan(s, kForward, c), "not standing (sit): stand_up first");
+}
+
+TEST_F(TakeControl, NeedsARecentMotionReport)
+{
+  auto c = ready();
+  c.motion_age = dp::kMotionReportAge + 0.1;
+  expect_refused(plan(standing_regular(), kForward, c), "no motion report for 0.6 s");
+  c.motion_age = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_FALSE(plan(standing_regular(), kForward, c).take);
+  c.motion_age = std::numeric_limits<double>::infinity();
+  EXPECT_FALSE(plan(standing_regular(), kForward, c).take);
+  c.motion_age = dp::kMotionReportAge;
+  EXPECT_TRUE(plan(standing_regular(), kForward, c).take);
+}
+
+TEST_F(TakeControl, AnUnfinishedTakeIsTakenAgainInTheNavigationMode)
+{
+  // A take set the Navigation usage mode, then failed or stopped: cmd_vel is dropped till a
+  // take finishes, so the next one runs from the Navigation usage mode, by the same rules.
+  auto s = standing_regular();
+  s.usage_mode = dp::usage_mode::kNavigation;
+  auto c = ready();
+  c.unfinished = true;
+  auto p = plan(s, kForward, c);
+  EXPECT_TRUE(p.take);
+  ASSERT_TRUE(p.gait.has_value());
+  EXPECT_EQ(*p.gait, dp::gait::kFlatNavigation);  // the gait step failed: again
+  s.gait = dp::gait::kFlatNavigation;
+  p = plan(s, kForward, c);
+  EXPECT_TRUE(p.take);
+  EXPECT_FALSE(p.gait.has_value());
+
+  c.since_failure = 0.5;
+  expect_refused(plan(s, kForward, c), "next take in 1.5 s (a take failed)");
+  c.since_failure = std::numeric_limits<double>::infinity();
+  expect_refused(plan(s, dp::Velocity{}, c), "control not held: the next drive command takes it");
+  s.linear_x = 0.3;
+  expect_refused(plan(s, kForward, c), "the robot moves (another controller drives it)");
+  c.estopped = true;  // stopped by emergency_stop
+  expect_refused(
+    plan(s, kForward, c), "emergency_stop was called: stand_up or control_right first");
+}
+
 TEST_F(TakeControl, ReasonIsTheFirstRuleThatFails)
 {
   auto s = standing_regular();
@@ -236,8 +305,14 @@ TEST_F(TakeControl, ReasonIsTheFirstRuleThatFails)
   s.linear_x = 1.0;
   auto c = ready();
   c.since_failure = 0.0;
+  c.motion_age = 1.0;
   const dp::Velocity zero{};
   EXPECT_EQ(plan(s, zero, c).reason, "hardware emergency stop pressed");
+  c.reports_pending = true;
+  EXPECT_EQ(
+    plan(s, zero, c).reason, "waiting for the robot's report after a service call");
+  c.estopped = true;
+  EXPECT_EQ(plan(s, zero, c).reason, "emergency_stop was called: stand_up or control_right first");
   c.busy = true;
   EXPECT_EQ(plan(s, zero, c).reason, "busy: a stand, sit or gait call runs");
   c.enabled = false;
@@ -248,21 +323,32 @@ TEST_F(TakeControl, ReasonIsTheFirstRuleThatFails)
   EXPECT_EQ(plan(s, zero, c).reason, "no link to the robot");
 
   s = standing_regular();
+  c = ready();
+  c.since_failure = 0.0;
+  c.motion_age = 1.0;
+  EXPECT_EQ(plan(s, kForward, c).reason, "no motion report for 1.0 s");
+  c.motion_age = 0.0;
+  EXPECT_EQ(plan(s, kForward, c).reason, "next take in 2.0 s (a take failed)");
+
   s.motion_state = -2;  // after emergency_stop: stand_up first, also once the retry period is over
   c = ready();
   c.since_failure = 0.1;
   EXPECT_EQ(plan(s, kForward, c).reason, "not standing (soft emergency stop): stand_up first");
 }
 
-TEST_F(TakeControl, StateCheckBeforeTheGaitSwitch)
+TEST_F(TakeControl, StateCheckAfterTheUsageMode)
 {
-  // After the usage mode step: navigation, still standing at rest; the gait may follow.
+  // After the usage mode step: navigation, still standing at rest; the gait may follow, or the
+  // take finishes with the robot's navigation gait.
   auto s = standing_regular();
   s.usage_mode = dp::usage_mode::kNavigation;
   EXPECT_EQ(dp::take_control_blocker(s, *s10_), "");
   s.motion_state = -2;  // emergency_stop came in between
   EXPECT_EQ(
     dp::take_control_blocker(s, *s10_), "not standing (soft emergency stop): stand_up first");
+  s.motion_state = 4;  // sat down (the report after a sit came late)
+  s.gait = dp::gait::kFlatNavigation;
+  EXPECT_EQ(dp::take_control_blocker(s, *s10_), "not standing (sit): stand_up first");
   s = standing_regular();
   s.hard_estop = 1;
   EXPECT_EQ(dp::take_control_blocker(s, *s10_), "hardware emergency stop pressed");
@@ -270,6 +356,10 @@ TEST_F(TakeControl, StateCheckBeforeTheGaitSwitch)
   s.angular_z = 0.3;
   EXPECT_EQ(
     dp::take_control_blocker(s, *s10_), "the robot moves (another controller drives it)");
+  s = standing_regular();
+  s.have_basic = false;  // reconnected meanwhile: no report on the new connection yet
+  s.have_motion = false;
+  EXPECT_EQ(dp::take_control_blocker(s, *s10_), "no basic status from the robot yet");
 }
 
 TEST_F(TakeControl, SameRulesOnTheM20S)

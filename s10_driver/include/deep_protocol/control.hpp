@@ -25,14 +25,25 @@ constexpr double kStoppedSpeed = 0.05;
 // m/s, rad/s: a command above this on one axis drives. At or below it on every axis it is a
 // stick at rest or noise, which never takes control.
 constexpr double kDriveCommand = 0.1;
+// s: an older motion report does not show whether the robot moves (no take).
+constexpr double kMotionReportAge = 0.5;
 
 // What the driver knows besides the robot's state.
 struct TakeControlContext
 {
-  bool enabled{true};  // take_control_on_cmd_vel
-  bool linked{false};  // status reports arrive
-  bool busy{false};    // a stand, sit or gait sequence (or another take) runs
-  // s since the last failed take or emergency stop; no take before retry_period has passed.
+  bool enabled{true};    // take_control_on_cmd_vel
+  bool linked{false};    // status reports arrive
+  bool busy{false};      // a stand, sit or gait sequence (or another take) runs
+  bool estopped{false};  // emergency_stop since the last stand_up or control_right
+  // A service call that changes the robot's state (stand, sit, emergency stop, usage mode,
+  // charging) runs, or no basic status and motion report came after it yet: the state may be
+  // from before it.
+  bool reports_pending{false};
+  double motion_age{0.0};  // s since the last motion report
+  // A take set the Navigation usage mode, then failed or stopped: cmd_vel stays dropped, and a
+  // drive command takes control again (from the Navigation usage mode too).
+  bool unfinished{false};
+  // s since the last failed take; no take before retry_period has passed.
   double since_failure{std::numeric_limits<double>::infinity()};
   double retry_period{2.0};  // s: take_control_retry_sec
 };
@@ -45,16 +56,18 @@ struct TakeControlPlan
 };
 
 // Whether the (clamped) `command` takes control now: linked, not in the Navigation usage mode
-// yet, enabled, no other sequence, nothing in the robot's state against it
-// (take_control_blocker), no failed take or emergency stop within the retry period, and a
-// command above kDriveCommand. Checked in this order: `reason` names the first that fails.
+// yet (unless a take is unfinished), enabled, no other sequence, no emergency stop since the
+// last stand_up or control_right, the reports after the last service call that changes the
+// robot's state, nothing in the robot's state against it (take_control_blocker), a motion
+// report within kMotionReportAge, no failed take within the retry period, and a command above
+// kDriveCommand. Checked in this order: `reason` names the first that fails.
 TakeControlPlan plan_take_control(
   const RobotState & state, const ModelInfo & model, const Velocity & command,
   const TakeControlContext & context);
 
-// What in the robot's state forbids a take, or the gait switch of one; "" when nothing does.
-// Needed: a basic status, no hardware emergency stop, a standing state (never after a soft
-// emergency stop, nor sitting, idle or damping: those need stand_up), a motion report, and
+// What in the robot's state forbids a take, or its steps after the usage mode; "" when nothing
+// does. Needed: a basic status, no hardware emergency stop, a standing state (never after a
+// soft emergency stop, nor sitting, idle or damping: those need stand_up), a motion report, and
 // stopped (no other controller moves the robot).
 std::string take_control_blocker(const RobotState & state, const ModelInfo & model);
 

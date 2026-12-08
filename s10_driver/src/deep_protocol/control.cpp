@@ -48,7 +48,7 @@ TakeControlPlan plan_take_control(
   if (!context.linked) {
     return refused("no link to the robot");
   }
-  if (state.have_basic && state.usage_mode == usage_mode::kNavigation) {
+  if (state.have_basic && state.usage_mode == usage_mode::kNavigation && !context.unfinished) {
     return refused("in the Navigation usage mode already");
   }
   if (!context.enabled) {
@@ -58,14 +58,23 @@ TakeControlPlan plan_take_control(
   if (context.busy) {
     return refused("busy: a stand, sit or gait call runs");
   }
+  if (context.estopped) {
+    return refused("emergency_stop was called: stand_up or control_right first");
+  }
+  if (context.reports_pending) {
+    return refused("waiting for the robot's report after a service call");
+  }
   const auto blocker = take_control_blocker(state, model);
   if (!blocker.empty()) {
     return refused(blocker);
   }
+  if (!(context.motion_age <= kMotionReportAge)) {
+    return refused("no motion report for " + seconds_text(context.motion_age));
+  }
   if (context.since_failure < context.retry_period) {
     return refused(
       "next take in " + seconds_text(context.retry_period - context.since_failure) +
-      " (a take failed or emergency_stop was called)");
+      " (a take failed)");
   }
   if (!drives(command)) {
     return refused("control not held: the next drive command takes it");
