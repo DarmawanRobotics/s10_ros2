@@ -1,0 +1,44 @@
+<?xml version="1.0"?>
+<!--
+  Sensor frames of the Lynx S10, from the Hardware Development Manual V1.0.3-0, section 1.9
+  "Sensor Coordinates" (body frame, mm). The manual gives the LiDAR rotations (yaw, pitch, roll);
+  it gives none for the IMU and the cameras.
+
+  /LIDAR/POINTS is one merged cloud published by the robot; its header frame is not documented:
+  check it on the robot (README, "Verify on the robot"). DEEP Robotics' own URDF places the IMU
+  and the LiDARs slightly differently (imu_link 0.0075 -0.0373 0.0556, rpy 1.57 1.57 0; LiDARs
+  at x +-0.22341 without the pitch).
+-->
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+  <xacro:macro name="sensor_frame" params="name parent xyz rpy">
+    <link name="${name}"/>
+    <joint name="${name}_joint" type="fixed">
+      <parent link="${parent}"/>
+      <child link="${name}"/>
+      <origin xyz="${xyz}" rpy="${rpy}"/>
+    </joint>
+  </xacro:macro>
+
+  <xacro:macro name="sensors" params="imu_rpy:='0 0 0'">
+    <xacro:sensor_frame name="imu_link" parent="base_link"
+      xyz="0.00952 0.03409 0.05630" rpy="${imu_rpy}"/>
+
+    <!-- yaw -3.14159, pitch -1.5707, roll 0 -->
+    <xacro:sensor_frame name="front_lidar_link" parent="base_link"
+      xyz="0.22417 0 0.0007" rpy="0 -1.5707 -3.14159"/>
+    <!-- S10 Pro only: yaw 0, pitch -1.5707, roll 0 -->
+    <xacro:sensor_frame name="back_lidar_link" parent="base_link"
+      xyz="-0.22417 0 0.0007" rpy="0 -1.5707 0"/>
+
+    <!-- wide-angle cameras: the rear, left and right ones on the S10 Pro only; the manual gives
+         no rotation, each is taken to look outwards -->
+    <xacro:sensor_frame name="front_camera_link" parent="base_link"
+      xyz="0.27065 0 0.04673" rpy="0 0 0"/>
+    <xacro:sensor_frame name="rear_camera_link" parent="base_link"
+      xyz="-0.27065 0 0.0467" rpy="0 0 3.14159"/>
+    <xacro:sensor_frame name="left_camera_link" parent="base_link"
+      xyz="0 0.0648 0.0599" rpy="0 0 1.5708"/>
+    <xacro:sensor_frame name="right_camera_link" parent="base_link"
+      xyz="0 -0.0648 0.0599" rpy="0 0 -1.5708"/>
+  </xacro:macro>
+</robot>
