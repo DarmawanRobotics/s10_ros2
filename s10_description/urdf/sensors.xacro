@@ -23,6 +23,10 @@
     <xacro:sensor_frame name="imu_link" parent="base_link"
       xyz="0.00952 0.03409 0.05630" rpy="${imu_rpy}"/>
 
+    <!-- lidar_link: frame of the merged /LIDAR/POINTS (vendor rslidar config: front LiDAR at x 0.22341
+         from it, same rotation as here: base_link within 1 mm) -->
+    <xacro:sensor_frame name="lidar_link" parent="base_link" xyz="0 0 0" rpy="0 0 0"/>
+
     <!-- yaw -3.14159, pitch -1.5707, roll 0 -->
     <xacro:sensor_frame name="front_lidar_link" parent="base_link"
       xyz="0.22417 0 0.0007" rpy="0 -1.5707 -3.14159"/>
