@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "deep_protocol/charge.hpp"
 #include "deep_protocol/client.hpp"
 #include "deep_protocol/control.hpp"
 #include "deep_protocol/frame.hpp"
@@ -98,8 +99,8 @@ struct Certificate
 
 // One client at a time; answers every request but the velocity command and pushes the status
 // reports after each heartbeat while `push_reports` is set: the basic status (`push_basic`,
-// RL control, flat navigation gait, `usage_mode`), a motion report at rest (`push_motion`) and
-// the device status.
+// RL control, flat navigation gait, `usage_mode`, `charge`), a motion report at rest
+// (`push_motion`) and the device status.
 class FakeRobot
 {
 public:
@@ -163,6 +164,7 @@ public:
   std::atomic<bool> push_basic{true};
   std::atomic<bool> push_motion{false};
   std::atomic<int> usage_mode{dp::usage_mode::kNavigation};
+  std::atomic<int> charge{0};
   std::atomic<bool> answer{true};
   std::atomic<int> error_code{0};
   std::atomic<int> accepted{0};
@@ -207,7 +209,8 @@ private:
         {"Command", dp::command::kStatusReport}, {"Time", "2026-01-01 00:00:00"},
         {"Items", {{"BasicStatus", {{"MotionState", 17}, {"Gait", 12290}, {"HES", 0},
               {"ControlUsageMode", usage_mode.load()}, {"PowerManagement", 0},
-              {"Sleep", false}, {"Model", "CD1"}, {"Version", "STD"}, {"Charge", 0}}}}}};
+              {"Sleep", false}, {"Model", "CD1"}, {"Version", "STD"},
+              {"Charge", charge.load()}}}}}};
       const std::string motion =
         R"({"PatrolDevice":{"Type":1048577,"Command":15728640,"Time":"2026-01-01 00:00:00",
         "Items":{"MotionStatus":{"LinearX":0,"LinearY":0,"AngularZ":0,"MotionState":17,
@@ -462,6 +465,52 @@ TEST(Client, ReportsCountOnTheirConnectionOnly)
   robot.push_motion = true;
   ASSERT_TRUE(wait_for([&] {return client.state().have_motion;}, 2000ms));
   EXPECT_TRUE(plan().take) << plan().reason;
+  client.stop();
+}
+
+TEST(Client, ChargeTaskFromTheBasicStatusAndTheDockAnswer)
+{
+  // The guard follows the robot's Charge in the basic status; a Charge 1 the robot refuses
+  // (0xE008: its task runs or is in error) releases the dock's hold, an accepted one keeps it
+  // until the robot reports its task.
+  FakeRobot robot(nullptr);
+  dp::Client client(config_for(robot.port(), false));
+  client.start();
+  ASSERT_TRUE(wait_for([&] {return client.linked() && client.state().have_basic;}, 3000ms));
+  const auto now = [] {
+      return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+  dp::ChargeGuard guard(0.3);
+  guard.report(client.state().charge, now());
+  EXPECT_EQ(guard.task(now()), dp::ChargeTask::kNone);
+
+  guard.dock_sent(now());
+  const auto accepted = client.call(dp::autonomous_charge(dp::charge::kStart), 2.0);
+  ASSERT_TRUE(accepted.ok) << accepted.message;
+  guard.dock_answered(!accepted.ok && accepted.error_code >= 0, now());
+  EXPECT_EQ(guard.task(now()), dp::ChargeTask::kDockCalled);
+  const auto request = robot.last(dp::type::kCharge, dp::command::kCharge);
+  ASSERT_TRUE(request.has_value());
+  EXPECT_EQ(request->items["Charge"], 1);
+
+  robot.charge = 1;  // the robot reports its task: going to the dock
+  ASSERT_TRUE(wait_for([&] {return client.state().charge == 1;}, 2000ms));
+  guard.report(client.state().charge, now());
+  EXPECT_EQ(guard.task(now()), dp::ChargeTask::kRunning);
+  robot.charge = 0;  // cancelled: idle again
+  ASSERT_TRUE(wait_for([&] {return client.state().charge == 0;}, 2000ms));
+  guard.report(client.state().charge, now());
+  EXPECT_EQ(guard.task(now()), dp::ChargeTask::kSettling);
+  EXPECT_TRUE(wait_for([&] {return guard.task(now()) == dp::ChargeTask::kNone;}, 2000ms));
+
+  robot.error_code = 0xE008;  // "Not allowed operation"
+  guard.dock_sent(now());
+  const auto refused = client.call(dp::autonomous_charge(dp::charge::kStart), 2.0);
+  EXPECT_FALSE(refused.ok);
+  EXPECT_EQ(refused.error_code, 0xE008);
+  guard.dock_answered(!refused.ok && refused.error_code >= 0, now());
+  EXPECT_EQ(guard.task(now()), dp::ChargeTask::kNone);
   client.stop();
 }
 

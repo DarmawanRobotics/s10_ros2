@@ -33,7 +33,10 @@ struct TakeControlContext
 {
   bool enabled{true};    // take_control_on_cmd_vel
   bool linked{false};    // status reports arrive
-  bool busy{false};      // a stand, sit or gait sequence (or another take) runs
+  // Why the driver keeps its hands off the robot (the vendor's charge task, ChargeGuard); ""
+  // when it does not.
+  std::string hands_off;
+  bool busy{false};      // a stand, sit, gait or dock call (or another take) runs
   bool estopped{false};  // emergency_stop since the last stand_up or control_right
   // A service call that changes the robot's state (stand, sit, emergency stop, usage mode,
   // charging) runs, or no basic status and motion report came after it yet: the state may be
@@ -55,12 +58,13 @@ struct TakeControlPlan
   std::string reason;       // why not, when take is false
 };
 
-// Whether the (clamped) `command` takes control now: linked, not in the Navigation usage mode
-// yet (unless a take is unfinished), enabled, no other sequence, no emergency stop since the
-// last stand_up or control_right, the reports after the last service call that changes the
-// robot's state, nothing in the robot's state against it (take_control_blocker), a motion
-// report within kMotionReportAge, no failed take within the retry period, and a command above
-// kDriveCommand. Checked in this order: `reason` names the first that fails.
+// Whether the (clamped) `command` takes control now: linked, hands on (no charge task of the
+// vendor: `reason` is then the hands_off text), not in the Navigation usage mode yet (unless a
+// take is unfinished), enabled, no other sequence, no emergency stop since the last stand_up or
+// control_right, the reports after the last service call that changes the robot's state,
+// nothing in the robot's state against it (take_control_blocker), a motion report within
+// kMotionReportAge, no failed take within the retry period, and a command above kDriveCommand.
+// Checked in this order: `reason` names the first that fails.
 TakeControlPlan plan_take_control(
   const RobotState & state, const ModelInfo & model, const Velocity & command,
   const TakeControlContext & context);

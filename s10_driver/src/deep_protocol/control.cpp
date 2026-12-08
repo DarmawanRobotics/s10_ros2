@@ -48,6 +48,9 @@ TakeControlPlan plan_take_control(
   if (!context.linked) {
     return refused("no link to the robot");
   }
+  if (!context.hands_off.empty()) {
+    return refused(context.hands_off);
+  }
   if (state.have_basic && state.usage_mode == usage_mode::kNavigation && !context.unfinished) {
     return refused("in the Navigation usage mode already");
   }

@@ -202,6 +202,29 @@ TEST_F(TakeControl, NotWhileAnotherControllerMovesTheRobot)
   expect_refused(plan(s), "no motion report from the robot yet");
 }
 
+TEST_F(TakeControl, NeverDuringTheVendorsChargeTask)
+{
+  // The robot's charge task runs, a dock call waits for it, or it ended within the settle time:
+  // the take refuses with the guard's reason, before every rule but the link.
+  const std::string charging =
+    "the vendor's auto-charge runs (charging): hands off until it ends; undock leaves the dock";
+  auto c = ready();
+  c.hands_off = charging;
+  expect_refused(plan(standing_regular(), kForward, c), charging);
+  auto s = standing_regular();
+  s.usage_mode = dp::usage_mode::kNavigation;  // the vendor's task sets it
+  expect_refused(plan(s, kForward, c), charging);
+  c.unfinished = true;
+  expect_refused(plan(s, kForward, c), charging);
+  c.hands_off = "the vendor's charge task ended: hands off for 2.0 s more";
+  expect_refused(plan(standing_regular(), kForward, c), c.hands_off);
+  c.linked = false;
+  expect_refused(plan(standing_regular(), kForward, c), "no link to the robot");
+  c = ready();
+  c.hands_off = "";
+  EXPECT_TRUE(plan(standing_regular(), kForward, c).take);
+}
+
 TEST_F(TakeControl, NotDuringAnotherSequence)
 {
   auto c = ready();
@@ -319,6 +342,8 @@ TEST_F(TakeControl, ReasonIsTheFirstRuleThatFails)
   EXPECT_EQ(
     plan(s, zero, c).reason,
     "control not held: stand_up or control_right (take_control_on_cmd_vel is false)");
+  c.hands_off = "dock called: hands off until the robot reports its charge task";
+  EXPECT_EQ(plan(s, zero, c).reason, c.hands_off);
   c.linked = false;
   EXPECT_EQ(plan(s, zero, c).reason, "no link to the robot");
 
