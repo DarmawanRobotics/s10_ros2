@@ -17,7 +17,9 @@
 
     velocity_via: protocol      # protocol: velocity command 0x00110002 | topic: /NAV_CMD (WITH_DRDDS)
     nav_cmd_topic: /NAV_CMD
-    control_frequency: 20.0     # Hz, velocity commands (topic: always 10 Hz)
+    control_frequency: 20.0     # Hz, velocity commands (topic: 10 Hz; send_on_command: keepalive)
+    send_on_command: false      # protocol: each cmd_vel on receipt (false: at control_frequency)
+    min_send_gap: 0.02          # s between commands sent on receipt (a zero that stops: at once)
     cmd_timeout: 0.5            # s without cmd_vel: zero
     zero_hold: 1.0              # s of zeros after cmd_timeout, then nothing is sent
     max_vx: 1.67                # m/s, the clamp (the guide's velocity command range)
@@ -26,6 +28,8 @@
     take_control_on_cmd_vel: true  # no control: a drive command takes it while the robot stands
     take_control_retry_sec: 2.0 # s after a failed take (emergency_stop: stand_up or control_right)
     charge_settle_sec: 5.0      # s hands off after the vendor's charge task (cmd_vel, take, calls)
+    dock_auto_clear: true       # dock clears a failed or refused start once (Charge 2, Charge 1)
+    dock_clear_timeout: 5.0     # s for the robot to report idle after that Charge 2
 
     odom_frame: odom
     base_frame: base_link
