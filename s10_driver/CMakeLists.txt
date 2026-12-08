@@ -72,6 +72,14 @@ if(BUILD_TESTING)
     TIMEOUT 120)
   target_link_libraries(test_deep_protocol deep_protocol)
 
+  # The node against the fake robot: driver_node.cpp once more, without its main().
+  ament_add_gtest(test_driver_node test/test_driver_node.cpp src/driver_node.cpp TIMEOUT 300)
+  target_compile_definitions(test_driver_node PRIVATE
+    DEEP_DEFAULT_MODEL="s10" DEEP_DRIVER_NODE_NO_MAIN=1)
+  target_link_libraries(test_driver_node deep_protocol)
+  ament_target_dependencies(test_driver_node
+    rclcpp std_msgs std_srvs geometry_msgs nav_msgs sensor_msgs diagnostic_msgs tf2_ros)
+
   find_package(ament_lint_auto REQUIRED)
   set(ament_cmake_copyright_FOUND TRUE)
   set(ament_cmake_cpplint_FOUND TRUE)

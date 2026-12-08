@@ -60,6 +60,7 @@ namespace
 
 constexpr double kMotionStale = 0.5;   // s: no motion report this long, no odometry
 constexpr double kImuStale = 0.5;      // s: an older /IMU sample gives no heading
+constexpr double kPacedTickRate = 100.0;  // Hz: the control timer with send_on_command
 
 double steady_now()
 {
@@ -124,9 +125,10 @@ double finite_mean(const std::vector<double> & values)
 class DeepDriverNode : public rclcpp::Node
 {
 public:
-  DeepDriverNode()
-  : Node(std::string(DEEP_DEFAULT_MODEL) + "_driver"),
-    gate_(0.5, 1.0)
+  explicit DeepDriverNode(const rclcpp::NodeOptions & options = rclcpp::NodeOptions())
+  : Node(std::string(DEEP_DEFAULT_MODEL) + "_driver", options),
+    gate_(0.5, 1.0),
+    pacer_(0.0, 0.05, 0.05)
   {
     read_parameters();
 
@@ -147,8 +149,14 @@ public:
     }
 #endif
 
+    // cmd_vel and the control timer in their own group, off the IMU (200 Hz) and the odometry;
+    // the latest command only (KeepLast 1, reliable, volatile: the mux's command QoS).
+    control_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    rclcpp::SubscriptionOptions cmd_options;
+    cmd_options.callback_group = control_group_;
     cmd_sub_ = create_subscription<geometry_msgs::msg::Twist>(
-      "cmd_vel", qos, std::bind(&DeepDriverNode::on_cmd_vel, this, _1));
+      "cmd_vel", rclcpp::QoS(rclcpp::KeepLast(1)).reliable().durability_volatile(),
+      std::bind(&DeepDriverNode::on_cmd_vel, this, _1), cmd_options);
     if (imu_source_ == "topic") {
       imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
         imu_input_topic_, rclcpp::SensorDataQoS(),
@@ -165,10 +173,9 @@ public:
     add_service("flat_gait", &DeepDriverNode::on_flat_gait);
     add_service("stairs_gait", &DeepDriverNode::on_stairs_gait);
 
-    const double control_rate = via_topic_ ? 10.0 : control_frequency_;
     control_timer_ = create_wall_timer(
-      std::chrono::duration<double>(1.0 / control_rate),
-      std::bind(&DeepDriverNode::on_control_tick, this));
+      std::chrono::duration<double>(1.0 / control_rate_),
+      std::bind(&DeepDriverNode::on_control_tick, this), control_group_);
     odom_timer_ = create_wall_timer(
       std::chrono::duration<double>(1.0 / odom_rate_),
       std::bind(&DeepDriverNode::on_odom_tick, this));
@@ -183,12 +190,23 @@ public:
     client_ = std::make_unique<dp::Client>(client_config_, callbacks);
     client_->start();
 
+    char velocity_path[160];
+    if (via_topic_) {
+      std::snprintf(velocity_path, sizeof(velocity_path), "%s at 10 Hz", nav_cmd_topic_.c_str());
+    } else if (send_on_command_) {
+      std::snprintf(
+        velocity_path, sizeof(velocity_path), "protocol velocity command on receipt (at least "
+        "%.3f s apart, again after %.3f s without one)", min_send_gap_, 1.0 / control_frequency_);
+    } else {
+      std::snprintf(
+        velocity_path, sizeof(velocity_path), "protocol velocity command at %.1f Hz",
+        control_frequency_);
+    }
     RCLCPP_INFO(
       get_logger(), "%s: %s %s:%d, cmd_vel -> %s, limits %.2f m/s, %.2f m/s, %.2f rad/s%s, "
       "hands off during the vendor's charge task and %.1f s after",
       model_->name.c_str(), client_config_.transport.tls ? "TLS" : "TCP",
-      client_config_.transport.host.c_str(), client_config_.transport.port,
-      via_topic_ ? nav_cmd_topic_.c_str() : "protocol velocity command",
+      client_config_.transport.host.c_str(), client_config_.transport.port, velocity_path,
       limits_.max_vx, limits_.max_vy, limits_.max_wz,
       take_on_cmd_vel_ ? ", a drive command takes control while the robot stands" : "",
       charge_settle_);
@@ -296,6 +314,19 @@ private:
       via_topic_ = false;
     }
 #endif
+    // Each command on receipt (the protocol path): the control timer at kPacedTickRate asks the
+    // pacer; control_frequency is the keepalive. Off: the gate's output at control_frequency.
+    send_on_command_ = declare_parameter<bool>("send_on_command", false);
+    min_send_gap_ = std::max(0.0, declare_parameter<double>("min_send_gap", 0.02));
+    if (send_on_command_ && via_topic_) {
+      RCLCPP_WARN(
+        get_logger(), "send_on_command needs velocity_via protocol: %s at 10 Hz",
+        nav_cmd_topic_.c_str());
+      send_on_command_ = false;
+    }
+    control_rate_ = via_topic_ ? 10.0 :
+      send_on_command_ ? std::max(kPacedTickRate, control_frequency_) : control_frequency_;
+    pacer_ = dp::SendPacer(min_send_gap_, 1.0 / control_frequency_, 1.0 / control_rate_);
 
     limits_.max_vx = declare_parameter<double>("max_vx", model_->max_vx);
     limits_.max_vy = declare_parameter<double>("max_vy", model_->max_vy);
@@ -473,7 +504,23 @@ private:
       return;
     }
     std::lock_guard<std::mutex> lock(gate_mutex_);
-    gate_.command(v, steady_now());
+    const double now = steady_now();
+    if (!send_on_command_) {
+      gate_.command(v, now);  // the control tick sends it
+      return;
+    }
+    // On receipt: sent under the gate lock after the control tick's checks, so a dock call's
+    // hold (taken under it too) comes before this command leaves or after, never between the
+    // check and the send.
+    if (!may_send(client_->state(), hands_off())) {
+      gate_.reset();
+      pacer_.reset();
+      return;
+    }
+    gate_.command(v, now);
+    if (pacer_.on_command(v, now)) {
+      send_gate_output(now);
+    }
   }
 
   void on_imu(const sensor_msgs::msg::Imu::SharedPtr msg)
@@ -512,6 +559,26 @@ private:
     client_->send(dp::velocity(v.vx, v.vy, v.wz));
   }
 
+  // Whether a velocity command may leave now, `why` being the hands-off reason (ChargeGuard): not
+  // during the vendor's charge task, without the link or control, nor after a take that did not
+  // finish. state.charge too: a basic status that shows a task may be in the state before the
+  // guard has it (on_report comes after the state update). Checked under gate_mutex_.
+  bool may_send(const dp::RobotState & state, const std::string & why) const
+  {
+    return why.empty() && state.charge <= 0 && control_held(state) && !take_unfinished_;
+  }
+
+  // Under gate_mutex_: sends the gate's output (nothing after zero_hold) and tells the pacer.
+  void send_gate_output(double now)
+  {
+    if (const auto out = gate_.output(now)) {
+      send_velocity(*out);
+      pacer_.sent(*out, now);
+    } else {
+      pacer_.reset();  // nothing to send: nothing is held
+    }
+  }
+
   void on_control_tick()
   {
     const auto state = client_->state();
@@ -521,20 +588,20 @@ private:
       // Sends under the gate lock: a dock call's hold (taken under it too) comes before this
       // command leaves or after, never between the check and the send.
       std::lock_guard<std::mutex> lock(gate_mutex_);
+      const double now = steady_now();
       {
         std::lock_guard<std::mutex> charge_lock(charge_mutex_);
-        const double now = steady_now();
         task = charge_.task(now);
         why = charge_.reason(now);
       }
-      // state.charge too: a basic status that shows a task may be in the state before the guard
-      // has it (on_report comes after the state update).
-      if (!why.empty() || state.charge > 0 || !control_held(state) || take_unfinished_) {
+      if (!may_send(state, why)) {
         // The vendor's charge task, no link or no control: nothing is sent (no zero either),
         // a stale command is dropped.
         gate_.reset();
-      } else if (const auto out = gate_.output(steady_now())) {
-        send_velocity(*out);
+        pacer_.reset();
+      } else if (!send_on_command_ || pacer_.on_tick(now)) {
+        // At control_frequency; with send_on_command a held command or a keepalive.
+        send_gate_output(now);
       }
     }
     log_charge_task(task, why);
@@ -937,6 +1004,7 @@ private:
         charge_.dock_sent(steady_now());
       }
       gate_.reset();
+      pacer_.reset();
     }
     send_velocity(dp::Velocity{});  // Dharma's motion stops before the vendor's task starts
     const auto r = client_->call(dp::autonomous_charge(dp::charge::kStart), request_timeout_);
@@ -1262,6 +1330,9 @@ private:
   double take_retry_{2.0};
   double charge_settle_{dp::kChargeSettle};
   double control_frequency_{20.0};
+  bool send_on_command_{false};
+  double min_send_gap_{0.02};
+  double control_rate_{20.0};  // Hz, the control timer
   double odom_rate_{50.0};
   bool via_topic_{false};
   bool publish_tf_{false};
@@ -1272,8 +1343,9 @@ private:
 
   // State.
   std::unique_ptr<dp::Client> client_;
-  std::mutex gate_mutex_;
+  std::mutex gate_mutex_;  // guards gate_ and pacer_; a velocity command is sent under it
   dp::VelocityGate gate_;
+  dp::SendPacer pacer_;
   std::mutex sequence_mutex_;  // one stand / sit / gait sequence at a time
   std::mutex motion_mutex_;
   dp::Velocity motion_;
@@ -1328,11 +1400,19 @@ private:
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_;
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
+  rclcpp::CallbackGroup::SharedPtr control_group_;  // cmd_vel and the control timer
   rclcpp::CallbackGroup::SharedPtr services_group_;
   std::vector<rclcpp::Service<Trigger>::SharedPtr> services_;
   rclcpp::TimerBase::SharedPtr control_timer_, odom_timer_, slow_timer_;
 };
 
+// The node for test/test_driver_node.cpp, which builds this file without main().
+std::shared_ptr<rclcpp::Node> make_deep_driver_node(const rclcpp::NodeOptions & options)
+{
+  return std::make_shared<DeepDriverNode>(options);
+}
+
+#ifndef DEEP_DRIVER_NODE_NO_MAIN
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
@@ -1359,3 +1439,4 @@ int main(int argc, char ** argv)
   rclcpp::shutdown();
   return 0;
 }
+#endif  // DEEP_DRIVER_NODE_NO_MAIN
