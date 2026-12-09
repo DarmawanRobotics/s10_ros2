@@ -44,5 +44,16 @@
       xyz="0 0.0648 0.0599" rpy="0 0 1.5708"/>
     <xacro:sensor_frame name="right_camera_link" parent="base_link"
       xyz="0 -0.0648 0.0599" rpy="0 0 -1.5708"/>
+
+    <!-- optical frames (REP 103: z along the view, x right, y down), the image frame_id an image
+         pipeline (Dharma's tag detector) needs; the same rotation from each camera_link -->
+    <xacro:sensor_frame name="front_camera_optical_frame" parent="front_camera_link"
+      xyz="0 0 0" rpy="-1.5707963 0 -1.5707963"/>
+    <xacro:sensor_frame name="rear_camera_optical_frame" parent="rear_camera_link"
+      xyz="0 0 0" rpy="-1.5707963 0 -1.5707963"/>
+    <xacro:sensor_frame name="left_camera_optical_frame" parent="left_camera_link"
+      xyz="0 0 0" rpy="-1.5707963 0 -1.5707963"/>
+    <xacro:sensor_frame name="right_camera_optical_frame" parent="right_camera_link"
+      xyz="0 0 0" rpy="-1.5707963 0 -1.5707963"/>
   </xacro:macro>
 </robot>
