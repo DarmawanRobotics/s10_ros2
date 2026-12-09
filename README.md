@@ -162,10 +162,10 @@ ros2 service call /s10/sit_down std_srvs/srv/Trigger
 | `cmd_vel` (sub) | `geometry_msgs/Twist` | body frame; KeepLast(1), reliable; clamped to `max_vx`, `max_vy`, `max_wz`; sent at `control_frequency`, or on receipt with `send_on_command` (see Sending cmd_vel); zero after `cmd_timeout`, then nothing; ignored while control is not held (then a drive command takes control if the robot stands, see Control), and during the vendor's charge task (see Charging) |
 | `odom` | `nav_msgs/Odometry` | 50 Hz; `odom` → `base_link`; twist from the motion report, pose integrated (heading from the IMU); covariances set; no TF unless `publish_tf` |
 | `imu` | `sensor_msgs/Imu` | `/IMU` (200 Hz) republished in `imu_link` |
-| `battery` | `sensor_msgs/BatteryState` | 1 Hz; voltage, percentage, temperature; CHARGING while charging; `present` false without the link |
+| `battery` | `sensor_msgs/BatteryState` | 1 Hz; voltage, percentage, temperature; CHARGING while charging (on the dock or by cable); `present` false without the link |
 | `joint_states` | `sensor_msgs/JointState` | 10 Hz, the 16 joint angles, names as in the URDF |
 | `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz, status `s10/driver`: `connected`, `control`, `mode`, `faults`, `model`, `firmware` (and `transport`, `velocity_via`, `charge`, `messages_received`); WARN `control not held: <why>` during the vendor's charge task (ERROR `fault: <faults>; control not held: <why>` while the robot lists a fault) |
-| `charge_state` | `std_msgs/String` | latched; `idle`, `docking`, `charging` (by cable too), `undocking`, `error` (also on the dock without current) |
+| `charge_state` | `std_msgs/String` | latched; `idle`, `docking`, `charging` (on the dock only), `line_charging` (by cable), `undocking`, `error` (also on the dock without current) |
 | `stand_up` (srv) | `std_srvs/Trigger` | Navigation usage mode, stand (RL control follows by itself; skipped when already standing, where the robot does not answer it), flat navigation gait |
 | `sit_down` (srv) | | zero, then sit |
 | `emergency_stop` (srv) | | zero, then the soft emergency stop (MotionParam `-2`); always accepted; without the link `success: false`: use the hardware stop; then no drive command takes control until `stand_up` or `control_right` |
@@ -388,6 +388,13 @@ source $VENDOR_SETUP && source ~/dharma/install/setup.bash
 ros2 launch dharma_bringup robot.launch.py config:=$HOME/dharma_robots/s10 robot_driver:=s10_bringup
 ```
 
+`charge_state` says `charging` only for the robot on its dock (`Charge` 2): Dharma's dock
+localization (`dharma_robots/s10`, `dock.enabled`) takes `charging` for the robot lying on its
+charging pile, at the site's docked pose. Charging by cable (`Charge` 6) is `line_charging`, which
+Dharma's bridge and docking treat as a charge task like the others. A driver from before
+`line_charging` reported cable charging as `charging`: with it, Dharma took a robot charging by
+cable for one on its pile.
+
 `robot_driver:=s10_bringup` starts this bringup with `namespace:=s10`; leave it out when the
 bringup runs as its own service. At boot, `~/dharma/scripts/setup.sh install service` with
 `DHARMA_ROBOT_CONFIG=$HOME/dharma_robots/s10` and `VENDOR_SETUP` as above (the
@@ -452,6 +459,8 @@ Written from the guides only. On the first robot, check and note:
 - [ ] `BatteryLevel` in % (0..100); `charge` per battery.
 - [ ] `Charge` 5 (`onPiling`) is "on the dock, no current" (mapped to `error`); `undock` (Charge
       0) makes the robot leave the dock (`undocking`).
+- [ ] `Charge` 6 (`line_charging`) while charging by cable, never on the dock, and `Charge` 2 on
+      the dock only: `charge_state` then says `line_charging` and `charging`.
 - [x] `Charge` 1 is refused (`0xE008`, `Not allowed operation`) while the vendor's task runs or is
       in error, and accepted in the regular and in the Navigation usage mode (CD1 PRO). The task
       sets the Navigation usage mode at its start and the regular one after its end (3.8 s after

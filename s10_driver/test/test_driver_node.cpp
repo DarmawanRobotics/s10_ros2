@@ -23,6 +23,7 @@
 
 #include "geometry_msgs/msg/twist.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/battery_state.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/trigger.hpp"
 
@@ -475,6 +476,44 @@ TEST_F(DriverNode, WithoutSendOnCommandTheControlTickSends)
     }
   }
   EXPECT_LE(values.size(), 3u);  // 0.6 s at 2 Hz
+}
+
+TEST_F(DriverNode, CableChargingIsLineChargingNotTheDock)
+{
+  // Charge 6 (by cable) is its own word: Dharma takes charging for the robot on its dock. The
+  // battery charges and the hands stay off, as on the dock.
+  robot_.charge = 6;
+  start({{"charge_settle_sec", rclcpp::ParameterValue(2.0)}});
+  ASSERT_TRUE(wait_charge_state("line_charging"));
+  std::mutex mutex;
+  std::optional<uint8_t> status;
+  auto battery = tester_->create_subscription<sensor_msgs::msg::BatteryState>(
+    "battery", rclcpp::SensorDataQoS(),
+    [&](const sensor_msgs::msg::BatteryState::SharedPtr msg) {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (msg->present) {
+        status = msg->power_supply_status;
+      }
+    });
+  ASSERT_TRUE(
+    wait_for(
+      [&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        return status.has_value();
+      }, 5000ms));
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    EXPECT_EQ(*status, sensor_msgs::msg::BatteryState::POWER_SUPPLY_STATUS_CHARGING);
+  }
+  for (int i = 0; i < 20; ++i) {
+    drive(0.3);
+    std::this_thread::sleep_for(20ms);
+  }
+  EXPECT_EQ(velocity_count(), 0);  // hands off, as on the dock
+
+  robot_.charge = 2;  // on the dock
+  ASSERT_TRUE(wait_charge_state("charging"));
+  battery.reset();
 }
 
 TEST_F(DriverNode, SendOnCommandSendsNothingDuringTheChargeTask)

@@ -226,8 +226,17 @@ TEST(Reports, ChargeStates)
   EXPECT_EQ(dp::charge_state_text(3), "undocking");
   EXPECT_EQ(dp::charge_state_text(4), "error");
   EXPECT_EQ(dp::charge_state_text(5), "error");
-  EXPECT_EQ(dp::charge_state_text(6), "charging");
+  EXPECT_EQ(dp::charge_state_text(6), "line_charging");  // a cable: never the dock
   EXPECT_EQ(dp::charge_state_text(-1), "");
+}
+
+TEST(Reports, ChargePowered)
+{
+  for (int charge : {-1, 0, 1, 3, 4, 5, 7}) {
+    EXPECT_FALSE(dp::charge_powered(charge)) << charge;
+  }
+  EXPECT_TRUE(dp::charge_powered(2));  // on the dock
+  EXPECT_TRUE(dp::charge_powered(6));  // by cable
 }
 
 TEST(Models, Table)

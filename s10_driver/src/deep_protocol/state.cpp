@@ -194,9 +194,14 @@ std::string charge_state_text(int charge)
     case 3: return "undocking";     // exitPile
     case 4: return "error";
     case 5: return "error";         // onPiling: on the dock but no current (0x1007)
-    case 6: return "charging";      // line_charging: charging by cable
+    case 6: return "line_charging"; // charging by cable: never the dock
     default: return "";
   }
+}
+
+bool charge_powered(int charge)
+{
+  return charge == 2 || charge == 6;
 }
 
 std::string faults_text(const std::vector<Fault> & faults)

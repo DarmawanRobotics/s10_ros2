@@ -743,7 +743,7 @@ private:
       msg.percentage = static_cast<float>(
         std::isfinite(level) ? std::clamp(level / 100.0, 0.0, 1.0) : dp::kUnknown);
       msg.temperature = static_cast<float>(finite_mean(temps));
-      charging = charging || dp::charge_state_text(state.charge) == "charging";
+      charging = charging || dp::charge_powered(state.charge);
       msg.power_supply_status = charging ?
         sensor_msgs::msg::BatteryState::POWER_SUPPLY_STATUS_CHARGING :
         sensor_msgs::msg::BatteryState::POWER_SUPPLY_STATUS_DISCHARGING;
