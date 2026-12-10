@@ -288,7 +288,7 @@ private:
       const std::string motion =
         R"({"PatrolDevice":{"Type":1048577,"Command":15728640,"Time":"2026-01-01 00:00:00",
         "Items":{"MotionStatus":{"LinearX":0,"LinearY":0,"AngularZ":0,"MotionState":17,
-        "Gait":12290}}}})";
+        "Gait":12290,"Height":0.385}}}})";
       nlohmann::json device;
       device["PatrolDevice"] = {{"Type", dp::type::kDevice},
         {"Command", dp::command::kStatusReport}, {"Time", "2026-01-01 00:00:00.000"},
