@@ -30,6 +30,7 @@
 #include "sensor_msgs/msg/battery_state.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
+#include "std_msgs/msg/float32.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "tf2_ros/transform_broadcaster.hpp"
@@ -137,6 +138,8 @@ public:
     imu_pub_ = create_publisher<sensor_msgs::msg::Imu>("imu", rclcpp::QoS(50));
     battery_pub_ = create_publisher<sensor_msgs::msg::BatteryState>("battery", qos);
     joint_pub_ = create_publisher<sensor_msgs::msg::JointState>("joint_states", qos);
+    // the body height the robot stands at (MotionStatus Height): base_link above the floor
+    height_pub_ = create_publisher<std_msgs::msg::Float32>("height", qos);
     diag_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("diagnostics", qos);
     charge_pub_ = create_publisher<std_msgs::msg::String>(
       "charge_state", rclcpp::QoS(1).reliable().transient_local());
@@ -401,6 +404,7 @@ private:
         motion_stamp_ = steady_now();
       }
       publish_joints(state);
+      publish_height(state);
       if (imu_source_ == "protocol") {
         publish_protocol_imu(state);
       }
@@ -439,6 +443,18 @@ private:
         }
       }
     }
+  }
+
+  void publish_height(const dp::RobotState & state)
+  {
+    // 0 when the report has no Height (or the robot gives none): nothing rather than a floor at
+    // base_link
+    if (!(state.height > 0.0)) {
+      return;
+    }
+    std_msgs::msg::Float32 msg;
+    msg.data = static_cast<float>(state.height);
+    height_pub_->publish(msg);
   }
 
   void publish_joints(const dp::RobotState & state)
@@ -1668,6 +1684,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr joint_pub_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diag_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr charge_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr height_pub_;
 #ifdef DEEP_WITH_DRDDS
   rclcpp::Publisher<drdds::msg::NavCmd>::SharedPtr nav_cmd_pub_;
 #endif

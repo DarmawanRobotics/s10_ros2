@@ -24,6 +24,7 @@
 #include "geometry_msgs/msg/twist.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/battery_state.hpp"
+#include "std_msgs/msg/float32.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/trigger.hpp"
 
@@ -476,6 +477,31 @@ TEST_F(DriverNode, WithoutSendOnCommandTheControlTickSends)
     }
   }
   EXPECT_LE(values.size(), 3u);  // 0.6 s at 2 Hz
+}
+
+TEST_F(DriverNode, HeightIsTheReportedBodyHeight)
+{
+  // MotionStatus Height (m, base_link above the floor) for the floor of the perception
+  robot_.push_motion = true;
+  start({});
+  std::mutex mutex;
+  std::optional<float> height;
+  auto sub = tester_->create_subscription<std_msgs::msg::Float32>(
+    "height", rclcpp::SensorDataQoS(), [&](const std_msgs::msg::Float32::SharedPtr msg) {
+      std::lock_guard<std::mutex> lock(mutex);
+      height = msg->data;
+    });
+  ASSERT_TRUE(
+    wait_for(
+      [&] {
+        std::lock_guard<std::mutex> lock(mutex);
+        return height.has_value();
+      }, 5000ms));
+  {
+    std::lock_guard<std::mutex> lock(mutex);
+    EXPECT_NEAR(*height, 0.385F, 1e-6F);
+  }
+  sub.reset();
 }
 
 TEST_F(DriverNode, CableChargingIsLineChargingNotTheDock)

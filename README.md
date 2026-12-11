@@ -164,6 +164,7 @@ ros2 service call /s10/sit_down std_srvs/srv/Trigger
 | `imu` | `sensor_msgs/Imu` | `/IMU` (200 Hz) republished in `imu_link` |
 | `battery` | `sensor_msgs/BatteryState` | 1 Hz; voltage, percentage, temperature; CHARGING while charging (on the dock or by cable); `present` false without the link |
 | `joint_states` | `sensor_msgs/JointState` | 10 Hz, the 16 joint angles, names as in the URDF |
+| `height` | `std_msgs/Float32` | 10 Hz, m: the height the body stands at (MotionStatus `Height`, base_link above the floor; 0.29-0.39 seen on the S10 Pro); none while the report gives no height. Dharma's `lidar_sector_node` takes its floor from it (`floor_height_topic`) |
 | `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz, status `s10/driver`: `connected`, `control`, `mode`, `faults`, `model`, `firmware` (and `transport`, `velocity_via`, `charge`, `messages_received`); WARN `control not held: <why>` during the vendor's charge task (ERROR `fault: <faults>; control not held: <why>` while the robot lists a fault) |
 | `charge_state` | `std_msgs/String` | latched; `idle`, `docking`, `charging` (on the dock only), `line_charging` (by cable), `undocking`, `error` (also on the dock without current) |
 | `stand_up` (srv) | `std_srvs/Trigger` | Navigation usage mode, stand (RL control follows by itself; skipped when already standing, where the robot does not answer it), flat navigation gait |
